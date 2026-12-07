@@ -108,25 +108,86 @@ SHAREDIR="$PREFIX/share"
 [ -n "$MANDIR" ] || MANDIR="$SHAREDIR/man/man1"
 
 # ----------------------------------------------------------------------------
-# Locate cargo (including when invoked via sudo where ~/.cargo/bin isn't in PATH)
+# Locate Rust toolchain binaries (including under sudo where ~/.cargo/bin isn't in PATH)
 # ----------------------------------------------------------------------------
-find_cargo() {
-    if have cargo; then
-        command -v cargo
+target_user_home() {
+    if [ -n "${SUDO_USER:-}" ] && [ "$(id -u)" -eq 0 ]; then
+        eval "printf '%s' ~$SUDO_USER" 2>/dev/null || printf '%s' "$HOME"
+    else
+        printf '%s' "$HOME"
+    fi
+}
+
+find_rust_tool() {
+    tool=$1
+    if have "$tool"; then
+        command -v "$tool"
         return 0
     fi
-    if [ -x "$HOME/.cargo/bin/cargo" ]; then
-        printf '%s\n' "$HOME/.cargo/bin/cargo"
+    if [ -x "$HOME/.cargo/bin/$tool" ]; then
+        printf '%s\n' "$HOME/.cargo/bin/$tool"
         return 0
     fi
     if [ -n "${SUDO_USER:-}" ]; then
         su_home=$(eval "printf '%s' ~$SUDO_USER" 2>/dev/null || true)
-        if [ -n "$su_home" ] && [ -x "$su_home/.cargo/bin/cargo" ]; then
-            printf '%s\n' "$su_home/.cargo/bin/cargo"
+        if [ -n "$su_home" ] && [ -x "$su_home/.cargo/bin/$tool" ]; then
+            printf '%s\n' "$su_home/.cargo/bin/$tool"
             return 0
         fi
     fi
     return 1
+}
+
+find_cargo() {
+    find_rust_tool cargo
+}
+
+# Ward-Rust uses Rust edition 2024 (requires rustc >= 1.85).
+MIN_RUSTC_MAJOR=1
+MIN_RUSTC_MINOR=85
+
+rustc_version_ok() {
+    rustc_bin=$1
+    ver=$("$rustc_bin" --version 2>/dev/null | awk '{print $2}')
+    [ -n "$ver" ] || return 1
+    major=$(printf '%s' "$ver" | cut -d. -f1)
+    minor=$(printf '%s' "$ver" | cut -d. -f2)
+    case "$major" in ''|*[!0-9]*) return 1 ;; esac
+    case "$minor" in ''|*[!0-9]*) return 1 ;; esac
+    if [ "$major" -gt "$MIN_RUSTC_MAJOR" ]; then
+        return 0
+    fi
+    if [ "$major" -eq "$MIN_RUSTC_MAJOR" ] && [ "$minor" -ge "$MIN_RUSTC_MINOR" ]; then
+        return 0
+    fi
+    return 1
+}
+
+confirm_prompt() {
+    prompt=$1
+    if [ "$YES" -eq 1 ]; then
+        return 0
+    fi
+    if [ ! -t 0 ]; then
+        return 1
+    fi
+    printf '%s [y/N] ' "$prompt" >&2
+    read -r reply || return 1
+    case "$reply" in
+        y|Y|yes|YES) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+install_rustup() {
+    have curl || die "curl is required to install rustup automatically; install curl or install Rust manually from https://rustup.rs"
+    info "Installing Rust toolchain via rustup (https://rustup.rs)..."
+    if [ -n "${SUDO_USER:-}" ] && [ "$(id -u)" -eq 0 ]; then
+        su -s /bin/sh "$SUDO_USER" -c "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path"
+    else
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+    fi
+    ok "Installed rustup and cargo"
 }
 
 # ----------------------------------------------------------------------------
@@ -192,6 +253,25 @@ install_distro_deps() {
             $SUDO pkgin -y install gtk4 libadwaita pkgconf desktop-file-utils gnupg2
             ;;
     esac
+
+    # Ensure Rust toolchain (cargo + rustup) is available for building from source.
+    need_rust=0
+    if ! find_rust_tool cargo >/dev/null 2>&1; then
+        warn "cargo is not installed"
+        need_rust=1
+    fi
+    if ! find_rust_tool rustup >/dev/null 2>&1; then
+        warn "rustup is not installed"
+        need_rust=1
+    fi
+    if [ "$need_rust" -eq 1 ]; then
+        if confirm_prompt "Install Rust toolchain (rustup + cargo) from https://rustup.rs now?"; then
+            install_rustup
+        else
+            warn "Skipping rustup installation. Install manually with:"
+            warn "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+        fi
+    fi
 }
 
 # ----------------------------------------------------------------------------
@@ -215,16 +295,32 @@ check_prereqs() {
         missing=1
     fi
 
-    if cargo_bin=$(find_cargo); then
-        rustc_bin=$(dirname "$cargo_bin")/rustc
-        if [ -x "$rustc_bin" ]; then
+    if cargo_bin=$(find_rust_tool cargo); then
+        ok "cargo ($("$cargo_bin" --version))"
+    else
+        warn "cargo not found (needed to build from source; install via https://rustup.rs)"
+        missing=1
+    fi
+
+    if rustc_bin=$(find_rust_tool rustc); then
+        if rustc_version_ok "$rustc_bin"; then
             ok "rustc ($("$rustc_bin" --version))"
-        elif have rustc; then
-            ok "rustc ($(rustc --version))"
+        else
+            warn "rustc ($("$rustc_bin" --version)) is too old; Ward requires Rust >= ${MIN_RUSTC_MAJOR}.${MIN_RUSTC_MINOR} (edition 2024)"
+            missing=1
         fi
     else
-        warn "cargo/rustc not found (needed to build from source; install via https://rustup.rs)"
+        warn "rustc not found (needed to build from source; install via https://rustup.rs)"
         missing=1
+    fi
+
+    if rustup_bin=$(find_rust_tool rustup); then
+        ok "rustup ($("$rustup_bin" --version 2>/dev/null | head -n 1))"
+    else
+        warn "rustup not found (recommended for Rust >= ${MIN_RUSTC_MAJOR}.${MIN_RUSTC_MINOR}: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh)"
+        if ! find_rust_tool cargo >/dev/null 2>&1; then
+            missing=1
+        fi
     fi
 
     if have gpg || have gpg2; then
@@ -360,7 +456,37 @@ build_or_find_binary() {
         return 0
     fi
 
-    cargo_bin=$(find_cargo) || die "cargo not found; install Rust from https://rustup.rs or pass --binary /path/to/ward"
+    cargo_bin=$(find_rust_tool cargo || true)
+    rustc_bin=$(find_rust_tool rustc || true)
+    rustup_bin=$(find_rust_tool rustup || true)
+
+    if [ -z "$cargo_bin" ] || [ -z "$rustc_bin" ]; then
+        missing_tools=""
+        [ -n "$cargo_bin" ]  || missing_tools="${missing_tools:+$missing_tools, }cargo"
+        [ -n "$rustc_bin" ]  || missing_tools="${missing_tools:+$missing_tools, }rustc"
+        [ -n "$rustup_bin" ] || missing_tools="${missing_tools:+$missing_tools, }rustup"
+        warn "Missing Rust toolchain component(s): $missing_tools"
+        if [ "$NO_DEPS" -eq 0 ] && confirm_prompt "Install Rust toolchain (rustup + cargo) from https://rustup.rs now?"; then
+            install_rustup
+            cargo_bin=$(find_rust_tool cargo || true)
+            rustc_bin=$(find_rust_tool rustc || true)
+            rustup_bin=$(find_rust_tool rustup || true)
+        fi
+        if [ -z "$cargo_bin" ] || [ -z "$rustc_bin" ]; then
+            warn "Install Rust with: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+            warn "Or run ./install.sh --install-deps, or pass --binary /path/to/ward"
+            die "missing required Rust toolchain component(s): $missing_tools"
+        fi
+    fi
+
+    if [ -z "$rustup_bin" ]; then
+        warn "rustup not found (using system cargo/rustc at $(dirname "$cargo_bin"))"
+    fi
+
+    if ! rustc_version_ok "$rustc_bin"; then
+        die "rustc ($("$rustc_bin" --version)) is too old; Ward requires Rust >= ${MIN_RUSTC_MAJOR}.${MIN_RUSTC_MINOR} (edition 2024). Install or update via rustup: https://rustup.rs"
+    fi
+
     cargo_dir=$(dirname "$cargo_bin")
     PATH="$cargo_dir:$PATH"
     export PATH
@@ -507,4 +633,22 @@ if [ -z "$D" ]; then
         *":$BINDIR:"*) ;;
         *) warn "$BINDIR is not in your PATH; add it or run $BINDIR/ward directly" ;;
     esac
+
+    # Warn if another ward binary or higher-priority .desktop file (e.g. an older Python Ward)
+    # shadows the newly installed Ward-Rust binary.
+    resolved_ward=$(command -v ward 2>/dev/null || true)
+    if [ -n "$resolved_ward" ] && [ "$resolved_ward" != "$BINDIR/ward" ]; then
+        warn "Another 'ward' binary comes first in PATH: $resolved_ward (installed: $BINDIR/ward)"
+        warn "Remove the older installation so 'ward' launches $BINDIR/ward"
+    fi
+    for other_bin in /usr/bin/ward /usr/local/bin/ward "$(target_user_home)/.local/bin/ward"; do
+        if [ "$other_bin" != "$BINDIR/ward" ] && [ -x "$other_bin" ]; then
+            warn "Another 'ward' installation exists at $other_bin; uninstall it to avoid launching an older version"
+        fi
+    done
+    user_desktop="$(target_user_home)/.local/share/applications/$APPID.desktop"
+    if [ "$PREFIX" != "$(target_user_home)/.local" ] && [ -f "$user_desktop" ]; then
+        warn "User desktop entry $user_desktop overrides system-wide $SHAREDIR/applications/$APPID.desktop"
+        warn "Remove it if your app launcher starts an older Ward installation"
+    fi
 fi

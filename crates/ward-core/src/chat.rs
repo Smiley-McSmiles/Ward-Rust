@@ -521,9 +521,10 @@ impl ChatService {
         let chat_type = if is_group { "groupchat" } else { "chat" };
         let existing_chat = core.chats.find(account_id, &peer, chat_type);
 
-        // Skip self-decrypting our own reflected/carbon/MAM messages if already stored locally.
-        if outgoing
-            && pm.is_encrypted()
+        // Skip decrypting already-stored messages (incoming or outgoing carbon/MAM replays).
+        // Forward-secret ratchets (OMEMO & Ward PQ) discard message keys after first decrypt,
+        // so re-decrypting an already-stored stanza would only log spurious replay errors.
+        if pm.is_encrypted()
             && let Some(ref ch) = existing_chat
         {
             let sid = if is_group {
