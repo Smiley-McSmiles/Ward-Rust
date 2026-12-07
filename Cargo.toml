@@ -1,0 +1,92 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ward-pq",
+    "crates/ward-omemo",
+    "crates/ward-xmpp",
+    "crates/ward-storage",
+    "crates/ward-markup",
+    "crates/ward-calls",
+    "crates/ward-core",
+    "crates/ward-bridge",
+    "crates/ward-gtk",
+]
+
+[workspace.package]
+version = "1.1.4"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/smiley-mcsmiles/Ward-Rust"
+
+[workspace.dependencies]
+# Internal workspace crates
+ward_pq = { path = "crates/ward-pq" }
+ward-omemo = { path = "crates/ward-omemo" }
+ward-xmpp = { path = "crates/ward-xmpp" }
+ward-storage = { path = "crates/ward-storage" }
+ward-markup = { path = "crates/ward-markup" }
+ward-calls = { path = "crates/ward-calls" }
+ward-core = { path = "crates/ward-core" }
+ward-bridge = { path = "crates/ward-bridge" }
+
+# Async runtime & networking
+tokio = { version = "1.54", features = ["full"] }
+futures-core = "0.3"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "tls12", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pki-types = "1"
+webpki-roots = "1.0"
+hickory-resolver = "0.26"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "charset", "http2", "stream", "json", "socks"] }
+
+# XML & Markdown
+quick-xml = "0.42"
+pulldown-cmark = "0.13"
+
+# Database & Serialization
+rusqlite = { version = "0.43", features = ["bundled", "modern_sqlite"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.9"
+
+# Cryptography (aligned with ward_pq)
+aes = "0.9.4"
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
+cbc = "0.2.1"
+curve25519-dalek = "5.1.0"
+ed25519-dalek = { version = "3.0.0", features = ["rand_core", "zeroize"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "getrandom", "zeroize"] }
+getrandom = { version = "0.4.3", features = ["sys_rng"] }
+rand_core = "0.10.1"
+hkdf = "0.13.0"
+hmac = "0.13.0"
+sha2 = "0.11.3"
+sha1 = "0.11.0"
+zeroize = { version = "1.8", features = ["derive"] }
+base64 = "0.23.1"
+hex = "0.4.3"
+
+# WebRTC / Calls (pure-Rust Sans-IO, zero GStreamer/OpenSSL)
+str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
+
+# Desktop integration (pure-Rust D-Bus / Secret Service, zero libsecret C dep)
+oo7 = "0.7.3"
+zbus = { version = "6.6", default-features = false, features = ["tokio"] }
+
+# GTK 4 & Libadwaita (compatible with GTK 4.24 / Libadwaita 1.10)
+gtk4 = { version = "0.11.5", features = ["v4_16"] }
+libadwaita = { version = "0.9.2", features = ["v1_6"] }
+
+# Media, QR, CLI, Utilities
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+qrcode = "0.15"
+clap = { version = "4.6", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "2.0"
+anyhow = "1.0"
+uuid = { version = "1.29", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+url = "2.5"
+regex = "1.13"
+dirs = "7.0"

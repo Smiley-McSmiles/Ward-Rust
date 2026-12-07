@@ -1,0 +1,131 @@
+.TH WARD 1 "December 2026" "Ward v1.1.4" "User Commands"
+.SH NAME
+ward \- private messaging on the open XMPP network
+.SH SYNOPSIS
+.B ward
+[\fIOPTIONS\fR] [\fIURI\fR...]
+.SH DESCRIPTION
+.B ward
+is an XMPP (Jabber) client for GTK 4 and libadwaita. Chats are end-to-end encrypted by default using
+.B PQ
+(\fIurn:ward:pq:0\fR, PQXDH + SPQR via the native Rust \fBlibward_pq\fR library), with automatic fallback to
+OMEMO 2 (secondary) and legacy OMEMO 0.3 (tertiary) when a contact does not advertise PQ support. When a new
+contact or chat request uses OMEMO or OMEMO 2, Ward displays a pre-quantum encryption warning. OpenPGP is also
+available as an option and shares its keys with GPGMan and GnuPG.
+.PP
+Running
+.B ward
+while it is already running brings the existing window to the front. \fBxmpp:\fR links (RFC 5122) given on the
+command line open the right chat, group or invitation.
+.SH OPTIONS
+.TP
+.BR \-b ", " \-\-background
+Start without a window and stay connected; used by "Start at login".
+.TP
+.BR \-q ", " \-\-quit
+Quit the running instance.
+.TP
+.B \-\-check
+Print which libraries and optional features (including Ward PQ, OMEMO, OpenPGP, and GStreamer) are available,
+with the commands to install what is missing, and exit.
+.TP
+.B \-\-memory\-report
+Show where the running Ward's memory goes.
+.TP
+.BI \-\-profile " NAME"
+Use an isolated profile directory (sets \fBWARD_HOME\fR).
+.TP
+.B \-\-headless
+Run Ward core and the local Unix-socket JSON-RPC API without GTK.
+.TP
+.B \-\-bridge
+Enable the AI harness bridge in headless mode.
+.TP
+.B \-\-mcp
+Run the stdio MCP server backed by the running Ward JSON-RPC API.
+.TP
+.BI \-\-api " METHOD" " " [ JSON ]
+Call the running Ward JSON-RPC API over its Unix socket.
+.TP
+.B \-\-setup\-agent
+Configure an agent XMPP account and \fIbridge.toml\fR from the command line.
+.TP
+.BI \-\-jid " JID"
+Agent JID for \fB\-\-setup\-agent\fR.
+.TP
+.BI \-\-password\-file " PATH"
+Password file for \fB\-\-setup\-agent\fR.
+.TP
+.BI \-\-owner " JID"
+Owner bare JID for \fB\-\-setup\-agent\fR (repeatable).
+.TP
+.BI \-\-harness " NAME"
+Default AI harness for bridge mode (e.g. \fIagy\fR, \fIopencode\fR, \fIclaude\fR, \fIcodex\fR, \fIopenclaw\fR, \fIhermes\fR).
+.TP
+.BI \-\-model " NAME"
+Default model or alias for bridge mode.
+.TP
+.BI \-\-workdir " DIR"
+Base workspace directory for per-chat isolated agent directories.
+.TP
+.B \-\-systemd
+Install and start a systemd user (or system with \fB\-\-user\fR) service for headless bridge mode.
+.TP
+.BI \-\-user " USER"
+OS user to run the systemd bridge service as.
+.TP
+.B \-\-debug
+Log everything to the terminal. Passwords and tokens are masked.
+.TP
+.B \-\-version
+Print the version and exit.
+.TP
+.BR \-h ", " \-\-help
+Show a short help.
+.SH ENVIRONMENT
+.TP
+.B WARD_HOME
+Keep all settings, history and caches in this folder instead of the XDG folders.
+.TP
+.B WARD_LOG
+Log level: debug, info or warning.
+.TP
+.B WARD_OFFLINE
+When set, open everything without connecting.
+.TP
+.B WARD_PQ_LIB
+Optional override path to \fIlibward_pq.so\fR (or \fI.dylib\fR).
+.TP
+.B WARD_SECRETS
+Where passwords are kept: keyring, file or memory (overrides the per-account setting).
+.TP
+.B WARD_VENDOR
+An extra folder of Python libraries (set by the launcher that install.sh writes).
+.SH FILES
+.TP
+.I ~/.config/ward/settings.json
+Settings (including \fIencryption.protocol\fR). Accounts and per-chat settings are in the database.
+.TP
+.I ~/.config/ward/custom.css
+Optional style sheet, loaded last when enabled in Preferences.
+.TP
+.I ~/.local/share/ward/ward.db
+Messages, contacts, chats and encryption keys (SQLite).
+.TP
+.I ~/.local/share/ward/python
+Libraries Ward installed itself (OMEMO support).
+.TP
+.I ~/.cache/ward
+Downloaded files, thumbnails and avatars.
+.SH EXAMPLES
+.TP
+.B ward xmpp:alex@example.org?message
+Open a chat with alex@example.org.
+.TP
+.B ward \-\-check
+See what is missing on this machine.
+.SH SEE ALSO
+.BR gpg (1),
+.BR prosody (1)
+.PP
+https://github.com/Smiley-McSmiles/Ward

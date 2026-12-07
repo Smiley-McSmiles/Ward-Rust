@@ -1,0 +1,202 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 WOOSAH -->
+<component type="desktop-application">
+  <id>io.github.smiley_mcsmiles.Ward</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Ward</name>
+  <summary>Private messaging on the open XMPP network</summary>
+  <developer id="io.github.smiley_mcsmiles">
+    <name>Ward contributors</name>
+  </developer>
+  <description>
+    <p>
+      Ward is a modern XMPP (Jabber) client for Linux and the BSDs. Chats are end-to-end encrypted with OMEMO
+      by default, and Ward talks to Conversations, Monal, Dino, Gajim and every other XMPP app on any server,
+      including your own.
+    </p>
+    <ul>
+      <li>Encrypted by default: OMEMO 2 and legacy OMEMO, with QR-code verification and clear trust decisions</li>
+      <li>Optional OpenPGP that shares keys with GPGMan and GnuPG</li>
+      <li>Markdown messages with code highlighting, tables, quotes, spoilers and task lists</li>
+      <li>Groups and channels: invites, moderation, roles, bookmarks and group settings</li>
+      <li>Replies, reactions, edits, deleting for everyone, read receipts and typing notifications</li>
+      <li>Files and images, encrypted when the chat is</li>
+      <li>Several accounts, message requests, blocking, full-text search and history from the server</li>
+      <li>Server administration for admins, an XML console and service discovery for developers</li>
+      <li>Adaptive: works on desktops, tablets and Linux phones</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.smiley_mcsmiles.Ward.desktop</launchable>
+  <provides>
+    <binary>ward</binary>
+  </provides>
+  <url type="homepage">https://github.com/smiley-mcsmiles/Ward-Rust</url>
+  <url type="bugtracker">https://github.com/smiley-mcsmiles/Ward-Rust/issues</url>
+  <url type="vcs-browser">https://github.com/smiley-mcsmiles/Ward-Rust</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>An encrypted chat</caption>
+      <image>https://raw.githubusercontent.com/smiley-mcsmiles/Ward-Rust/main/docs/screenshots/chat.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>A group with its members</caption>
+      <image>https://raw.githubusercontent.com/smiley-mcsmiles/Ward-Rust/main/docs/screenshots/group.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Dark style</caption>
+      <image>https://raw.githubusercontent.com/smiley-mcsmiles/Ward-Rust/main/docs/screenshots/chat-dark.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>On a phone</caption>
+      <image>https://raw.githubusercontent.com/smiley-mcsmiles/Ward-Rust/main/docs/screenshots/narrow.png</image>
+    </screenshot>
+  </screenshots>
+  <branding>
+    <color type="primary" scheme_preference="light">#99c1f1</color>
+    <color type="primary" scheme_preference="dark">#1a5fb4</color>
+  </branding>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+    <control>touch</control>
+  </supports>
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">intense</content_attribute>
+    <content_attribute id="social-info">mild</content_attribute>
+    <content_attribute id="social-audio">none</content_attribute>
+    <content_attribute id="social-contacts">intense</content_attribute>
+  </content_rating>
+  <keywords>
+    <keyword>XMPP</keyword>
+    <keyword>Jabber</keyword>
+    <keyword>OMEMO</keyword>
+    <keyword>Messenger</keyword>
+  </keywords>
+  <releases>
+    <release version="1.1.4" date="2026-12-06">
+      <description>
+        <ul>
+          <li>Fix Ward PQ one-time prekey reuse by randomly selecting prekeys and always republishing PEP bundles after consumption</li>
+          <li>Add bridge keys command (keys, keys refresh, keys reset), per-chat turn queueing, and clean process-group stop handling</li>
+          <li>Fix OMEMO device-list repair on startup/refresh and polish Devices dialog status pills</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.1.3" date="2026-12-05">
+      <description>
+        <ul>
+          <li>Add native LaTeX math rendering for inline ($...$, \(...\)) and display ($$...$$, \[...\]) formulas with stacked fractions, integrals/summations, matrices, zoom support, and Save/Copy buttons</li>
+          <li>Make Markdown task list checkboxes clickable directly in messages (syncing outgoing messages via XEP-0308 and saving received toggles locally)</li>
+          <li>Add zebra-striped Markdown tables with Save as CSV and Copy as CSV buttons, inline code click-to-copy in table cells, and code block line numbers with word-wrap toggle and language-aware Save buttons</li>
+          <li>Add a Saved Messages shortcut (+ menu / Ctrl+Shift+S) for encrypted cross-device notes to self</li>
+          <li>Add Silent Send and Scheduled Send via right-click on the Send button or Ctrl+Shift+Enter, with clickable in-chat scheduled bubbles to edit, reschedule, send now, or delete</li>
+          <li>Eliminate GTK 4 scroll oscillation in long chats with a layout-aware sliding window, wall momentum cancellation, ±200 background prewarming, and in-place MessageRow recycling</li>
+          <li>Fix right-click menus on tall/expandable messages, unify Copy selection / Copy message, add encryption fade animations in Cozy and Compact modes, lock the quick reaction bar while the emoji picker is open, and forward attachments as real files</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.1.2" date="2026-12-04">
+      <description>
+        <ul>
+          <li>Make Bubbles the default message layout with encryption-coded bubble colors (Red for unencrypted, Green for OMEMO, Blue for Ward PQ) and customizable colors in Preferences</li>
+          <li>Fade newly sent outgoing bubbles smoothly back to Adwaita gray, and color the send button to match the active encryption protocol</li>
+          <li>Eliminate the 1-frame scroll/snap stutter on encrypted message sends and preserve kinetic scroll momentum in long chats</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.1.1" date="2026-12-03">
+      <description>
+        <ul>
+          <li>Add PQ (urn:ward:pq:0) post-quantum end-to-end encryption (PQXDH with ML-KEM-1024 + X25519 + Ed25519 and Sparse Post-Quantum Ratchet) as the default primary protocol via native Rust library libward_pq, with OMEMO 2 and legacy OMEMO fallback</li>
+          <li>Add Preferred Encryption Protocol chooser in Preferences, PQ menu/trust dialog integration, pre-quantum warnings on new OMEMO/OMEMO 2 chats and requests, and support across all Linux/BSD/Flatpak/AppImage packages</li>
+          <li>Fix scroll bottom-stickiness under layout jitter and refine message entrance animations</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.1.0" date="2026-11-29">
+      <description>
+        <p>Release 1.1.0</p>
+      </description>
+    </release>
+    <release version="1.0.9" date="2026-11-29">
+      <description>
+        <ul>
+          <li>Fix chat image attachments intermittently rendering blank when decoded asynchronously</li>
+          <li>Require python3-pip in the RPM package and fix target verification in ward.extras</li>
+          <li>Scale composer input and sender names with text zoom shortcuts</li>
+          <li>Fix new-message slide-up animation jitter against bottom-snapping</li>
+          <li>Float the quick-reactions pill independently above hovered messages so it never blocks code-block copy buttons or single-line text</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.8" date="2026-11-28">
+      <description>
+        <ul>
+          <li>Fix OMEMO installation on Python 3.14/3.15+ (such as Fedora 45) by falling back to the prebuilt abi3 xeddsa wheel instead of compiling from source</li>
+          <li>Share the same OMEMO installer logic across install.sh and Ward's built-in Preferences installer, and add Python 3.15 detection</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.7" date="2026-11-24">
+      <description>
+        <ul>
+          <li>Eliminate chat-switching freezes and animation stutter (crossfade chat transition, row recycling, async image/video loading, and auto renderer default)</li>
+          <li>Keep chats snapped to the bottom on new messages and add a top "New message" pill when scrolled up</li>
+          <li>Fix PyGObject container reference leaks, bound texture cache memory (48 MiB), and add a dedicated SQLite WAL read lane with new indexes</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.6" date="2026-11-19">
+      <description>
+        <ul>
+          <li>Scrolling over a code block or table no longer moves the conversation at double speed</li>
+          <li>Message-list performance optimizations, sequential file uploads, and spellcheck replacement fixes</li>
+          <li>Security hardening, resource and portal fd cleanup, and widget-lifetime fixes</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.5" date="2026-10-26">
+      <description>
+        <p>Deleting a message now takes its photo or video with it, and destroying a group removes the room from
+        Ward instead of leaving an empty group behind. Clearing a history deletes the cached media too.</p>
+      </description>
+    </release>
+    <release version="1.0.4" date="2026-10-24">
+      <description>
+        <p>Create groups with a suggested room address and invite contacts from a searchable list. Reject
+        group-service domains when joining, with a clear message. The AppImage now opens photos and videos with
+        the desktop's default app on every desktop.</p>
+      </description>
+    </release>
+    <release version="1.0.3" date="2026-10-24">
+      <description>
+        <p>Choose Default (OMEMO) for legacy OMEMO, OMEMO 2, GPG/PGP or Off. Removing a device now deletes its
+        published OMEMO bundles, and Remove inactive devices cleans up orphaned ones.</p>
+      </description>
+    </release>
+    <release version="1.0.2" date="2026-10-22">
+      <description>
+        <p>Back up and restore this device's OMEMO identity and sessions, and export OpenPGP public or secret keys,
+        so reinstalling Ward or moving to another computer keeps the same encryption keys. Importing a device backup
+        keeps its device ID, so contacts do not have to approve a new device.</p>
+      </description>
+    </release>
+    <release version="1.0.1" date="2026-10-20">
+      <description>
+        <p>Calls work with Conversations and Snikket, including desktop screen sharing and microphone/speaker selection.
+        The AppImage and Flatpak bundle GtkSourceView data, libspelling and the OMEMO libraries, and the Flatpak uses
+        GNOME 50.</p>
+      </description>
+    </release>
+    <release version="1.0.0" date="2026-10-18">
+      <description>
+        <p>The first release: encrypted chats and groups, Markdown, files, several accounts, OpenPGP with GPGMan
+        keys, server administration, and packages for many Linux distributions and the BSDs.</p>
+      </description>
+    </release>
+  </releases>
+</component>

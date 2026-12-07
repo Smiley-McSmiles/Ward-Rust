@@ -1,0 +1,27 @@
+[package]
+name = "ward-omemo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust OMEMO 2 (XEP-0384), Legacy OMEMO (0.3), X3DH, Double Ratchet, XEdDSA, and SCE (XEP-0420)"
+
+[dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+base64.workspace = true
+cbc.workspace = true
+curve25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+quick-xml.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true

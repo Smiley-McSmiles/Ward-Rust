@@ -1,0 +1,24 @@
+[package]
+name = "ward-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SQLite storage layer (bundled sqlite3 + FTS5) and XDG paths/settings for Ward"
+
+[dependencies]
+aes-gcm.workspace = true
+base64.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+getrandom.workspace = true
+hkdf.workspace = true
+oo7.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true

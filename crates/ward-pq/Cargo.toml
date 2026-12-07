@@ -1,0 +1,25 @@
+[package]
+name = "ward_pq"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Post-Quantum PQXDH + SPQR cryptographic backend for Ward XMPP"
+
+[lib]
+name = "ward_pq"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
+base64 = "0.23.1"
+ed25519-dalek = { version = "3.0.0", features = ["rand_core", "zeroize"] }
+getrandom = { version = "0.4.3", features = ["sys_rng"] }
+hkdf = "0.13.0"
+hmac = "0.13.0"
+ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }
+rand_core = "0.10.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11.3"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "getrandom", "zeroize"] }
+zeroize = { version = "1.8", features = ["derive"] }

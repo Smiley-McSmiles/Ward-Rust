@@ -1,0 +1,197 @@
+/* Ward - libadwaita refinements.  Colours come from the theme (@accent_color, @card_bg_color...), so light, dark,
+   high contrast and accent colours all work.  Users can override anything in ~/.config/ward/custom.css. */
+
+/* ---------------------------------------------------------------- sidebar */
+.chat-list { background: none; }
+.chat-list > row { padding: 0; border-radius: 10px; margin: 1px 6px; }
+.chat-row { padding: 8px 8px; }
+.chat-list.compact .chat-row { padding: 4px 8px; }
+.chat-row-title { font-weight: 600; }
+.chat-row.unread .chat-row-title { font-weight: 800; }
+.chat-row-preview { font-size: 0.9em; opacity: 0.7; }
+.chat-row.unread .chat-row-preview { opacity: 0.95; }
+.chat-row-time { font-size: 0.8em; opacity: 0.6; font-feature-settings: "tnum"; }
+.chat-row .typing { color: @accent_color; font-style: italic; opacity: 1; }
+.chat-row .draft { color: @error_color; }
+.unread-badge {
+  background-color: @accent_bg_color; color: @accent_fg_color; border-radius: 999px;
+  min-width: 18px; min-height: 18px; padding: 0 5px; font-size: 0.75em; font-weight: bold;
+}
+.unread-badge.muted { background-color: alpha(@window_fg_color, 0.3); }
+.unread-badge.mention { background-color: @error_bg_color; color: @error_fg_color; }
+.account-stripe { min-width: 3px; border-radius: 2px; margin: 4px 0; }
+.section-header { font-size: 0.8em; font-weight: bold; opacity: 0.6; margin: 10px 14px 2px 14px; }
+.filter-chips button { border-radius: 999px; padding: 2px 6px; min-height: 26px; min-width: 0; font-size: 0.9em; }
+.request-row { background-color: alpha(@accent_bg_color, 0.08); }
+
+/* presence dots on avatars */
+.presence-dot { min-width: 10px; min-height: 10px; border-radius: 999px; border: 2px solid @window_bg_color; }
+.presence-dot.available, .presence-dot.chat { background-color: @success_color; }
+.presence-dot.away, .presence-dot.xa { background-color: @warning_color; }
+.presence-dot.dnd { background-color: @error_color; }
+.presence-dot.offline { background-color: transparent; border-color: transparent; }
+
+/* ---------------------------------------------------------------- conversation */
+.message-list { background: none; padding-bottom: 14px; }
+.message-list > row { padding: 0; background: none; }
+.message-list > row:hover { background: none; }
+.message-row { padding: 2px 12px; }
+.message-row.first { padding-top: 8px; }
+.message-row:hover, .message-row.hovered { background-color: alpha(@window_fg_color, 0.03); }
+.message-row.selected { background-color: alpha(@accent_bg_color, 0.15); }
+.message-row.highlight { background-color: alpha(@warning_color, 0.12); }
+.message-row.mention { background-color: alpha(@accent_bg_color, 0.07); }
+@keyframes msg-enter {
+  from { opacity: 1; transform: translateY(16px); }
+  to   { opacity: 1; transform: translateY(0px); }
+}
+.message-row.animate-enter {
+  animation-name: msg-enter;
+  animation-duration: 220ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  animation-fill-mode: both;
+}
+.message-sender { font-weight: bold; }
+.message-time { font-size: 0.8em; opacity: 0.55; font-feature-settings: "tnum"; }
+.message-meta { font-size: 0.8em; opacity: 0.65; }
+.message-text { }
+.message-text.emoji-only { font-size: 500%; }
+.message-text.action { font-style: italic; }
+.message-deleted { font-style: italic; opacity: 0.55; }
+.message-error { color: @error_color; font-size: 0.85em; }
+.message-unencrypted { border-left: 3px solid @error_color; padding-left: 6px; }
+.status-line { font-size: 0.85em; opacity: 0.6; padding: 2px 12px; }
+.call-history { font-style: italic; }
+.date-separator { font-size: 0.85em; font-weight: bold; opacity: 0.6; margin: 12px 0 4px 0; }
+.new-messages { color: @accent_color; font-size: 0.8em; font-weight: bold; }
+.new-messages separator { background-color: @accent_color; }
+
+/* bubbles layout */
+.bubbles .message-content {
+  background-color: @card_bg_color; border-radius: 14px; padding: 6px 10px;
+  box-shadow: 0 1px 2px alpha(black, 0.08);
+}
+.bubbles .message-row.outgoing .message-content { background-color: alpha(@window_fg_color, 0.09); }
+/* compact layout: IRC-like */
+.compact .message-row { padding-top: 0; padding-bottom: 0; }
+
+.quote-block { border-left: 3px solid alpha(@accent_color, 0.6); padding-left: 8px; margin: 2px 0; }
+.reply-preview {
+  border-left: 3px solid @accent_color; padding: 2px 8px; margin-bottom: 2px;
+  background-color: alpha(@accent_bg_color, 0.06); border-radius: 0 6px 6px 0;
+}
+.reply-preview label { font-weight: normal; }
+.reply-preview .author { font-weight: bold; color: @accent_color; font-size: 0.85em; }
+.reply-preview .text { font-size: 0.9em; opacity: 0.8; }
+button.message-meta { padding: 0 4px; min-height: 0; min-width: 0; font-weight: normal; }
+.code-block { border-radius: 8px; background-color: alpha(@window_fg_color, 0.06); }
+.code-block .code-header { font-size: 0.8em; padding: 2px 4px 2px 10px; opacity: 0.8; }
+.code-block textview, .code-block .message-code { background: none; padding: 6px 10px; font-family: monospace; }
+.code-block .code-gutter { padding: 6px 6px 6px 10px; font-family: monospace; opacity: 0.45; border-right: 1px solid alpha(@window_fg_color, 0.10); }
+.message-table { border: 1px solid alpha(@window_fg_color, 0.15); border-radius: 8px; }
+.message-table .table-grid label { padding: 5px 10px; }
+.message-table .header { font-weight: bold; background-color: alpha(@window_fg_color, 0.08); }
+.message-table .row-even { background-color: transparent; }
+.message-table .row-odd { background-color: alpha(@window_fg_color, 0.04); }
+.message-math { border-radius: 8px; background-color: alpha(@window_fg_color, 0.05); }
+.message-math .code-header { font-size: 0.8em; padding: 2px 4px 2px 10px; opacity: 0.8; }
+.message-math .math-body { padding: 10px 14px 12px 14px; font-size: 1.12em; }
+.message-math .math-frac { margin: 0 3px; }
+.message-math .math-frac-bar { min-height: 1px; background-color: alpha(@window_fg_color, 0.7); margin: 2px 0; }
+.message-math .math-bigop { margin: 0 4px; }
+.message-math .math-bigop-sym { font-family: serif; font-size: 1.45em; line-height: 1.0; }
+.message-math .math-bigop-text { font-family: serif; font-size: 1.05em; }
+.message-math .math-sqrt-sym { font-family: serif; font-size: 1.15em; }
+.message-math .math-sqrt-rad { border-top: 1px solid alpha(@window_fg_color, 0.7); padding: 1px 3px 0 3px; }
+.message-math .math-delim { font-family: serif; font-size: 1.8em; font-weight: 300; opacity: 0.85; }
+.scheduled-bubble {
+  border-radius: 14px;
+  padding: 6px 12px;
+  border: 1px dashed alpha(@accent_color, 0.55);
+  background-color: alpha(@accent_bg_color, 0.10);
+}
+.scheduled-bubble:hover { background-color: alpha(@accent_bg_color, 0.16); }
+.spoiler-hint { font-size: 0.85em; opacity: 0.7; }
+
+.reaction {
+  border-radius: 999px; padding: 0 8px; min-height: 24px; font-size: 0.9em;
+  background-color: alpha(@window_fg_color, 0.07);
+}
+.reaction.mine { background-color: alpha(@accent_bg_color, 0.25); box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.5); }
+.hover-bar {
+  background-color: @popover_bg_color; border-radius: 10px; padding: 2px;
+  box-shadow: 0 1px 3px alpha(black, 0.2), 0 0 0 1px alpha(black, 0.05);
+}
+.hover-bar button { min-width: 28px; min-height: 28px; padding: 0 4px; }
+
+.attachment-card { border-radius: 10px; background-color: alpha(@window_fg_color, 0.06); padding: 8px 10px; }
+.attachment-image { border-radius: 10px; }
+.link-preview { border-left: 3px solid alpha(@accent_color, 0.5); padding: 4px 8px; border-radius: 0 8px 8px 0;
+  background-color: alpha(@window_fg_color, 0.04); }
+.link-preview .title { font-weight: bold; }
+
+/* composer */
+.composer { padding: 6px 8px; }
+.composer-box { border-radius: 14px; background-color: alpha(@window_fg_color, 0.06); padding: 4px 8px; }
+.composer textview, .composer text { background: none; }
+.composer-banner { padding: 4px 10px; font-size: 0.9em; border-radius: 10px; margin: 0 8px;
+  background-color: alpha(@accent_bg_color, 0.1); }
+.composer-banner.editing { background-color: alpha(@warning_color, 0.15); }
+.jump-button { margin: 12px; }
+.new-message-pill { margin-top: 10px; padding: 6px 14px; font-weight: 600;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25); }
+.conversation-banner { padding: 6px 12px; background-color: alpha(@accent_bg_color, 0.1); }
+.conversation-banner button { padding: 2px 12px; }
+
+/* encryption and trust */
+.trust-verified { color: @success_color; }
+.trust-trusted { color: @accent_color; }
+.trust-undecided { color: @warning_color; }
+.trust-distrusted { color: @error_color; }
+.trust-inactive { opacity: 0.5; }
+.fingerprint { font-family: monospace; font-size: 0.95em; }
+.fingerprint-group { font-family: monospace; font-weight: bold; }
+.lock-off { color: @error_color; }
+
+/* members panel */
+.members-panel { background-color: @sidebar_bg_color; }
+.role-header { font-size: 0.8em; font-weight: bold; opacity: 0.6; margin: 10px 12px 2px 12px; }
+.hat { font-size: 0.75em; border-radius: 999px; padding: 0 6px; background-color: alpha(@accent_bg_color, 0.15); }
+
+/* tools */
+.xml-console textview { font-family: monospace; font-size: 0.9em; }
+.xml-in { color: @accent_color; }
+.xml-out { color: @success_color; }
+
+.welcome-logo { margin-bottom: 12px; }
+.step-done { color: @success_color; }
+.step-active { color: @accent_color; font-weight: bold; }
+.captcha { border-radius: 8px; }
+.qr-code { background-color: white; padding: 12px; border-radius: 12px; }
+.video-fullscreen { background-color: black; }
+/* calls */
+.call-window { background-color: #1e1e22; color: white; }
+.call-window .dim-label { color: alpha(white, 0.7); }
+.call-remote { background-color: black; }
+.call-local { border-radius: 12px; box-shadow: 0 2px 8px alpha(black, 0.5); }
+.call-button { min-width: 56px; min-height: 56px; }
+.call-button image { -gtk-icon-size: 22px; }
+.call-button:not(.destructive-action):not(.suggested-action):not(.success) {
+  background-color: alpha(white, 0.15); color: white; }
+.call-button:checked { background-color: white; color: #1e1e22; }
+.call-button.success { background-color: @success_bg_color; color: @success_fg_color; }
+.call-video-status { padding: 4px 10px; border-radius: 8px; }
+.call-line { margin: 6px 0; padding: 6px 12px; border-radius: 12px; background-color: alpha(currentColor, 0.06); }
+.call-line.missed { color: @error_color; }
+
+/* stateful progress pill (e.g. device refresh / cleanup) */
+.status-pill {
+  background-color: @card_bg_color;
+  color: @window_fg_color;
+  border-radius: 999px;
+  border: 1px solid alpha(@window_fg_color, 0.12);
+  box-shadow: 0 2px 6px alpha(black, 0.14);
+  padding: 6px 14px 6px 12px;
+}
+.status-pill spinner { color: @accent_color; }
+.status-pill label { font-weight: 500; }

@@ -1,0 +1,11 @@
+[package]
+name = "ward-markup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Markdown, XEP-0393 Message Styling, emoji shortcodes, and native LaTeX math renderer for Ward"
+
+[dependencies]
+pulldown-cmark.workspace = true
+regex.workspace = true
+serde.workspace = true

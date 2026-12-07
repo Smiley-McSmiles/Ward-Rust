@@ -1,0 +1,58 @@
+{
+  "id": "io.github.smiley_mcsmiles.Ward",
+  "runtime": "org.gnome.Platform",
+  "runtime-version": "48",
+  "sdk": "org.gnome.Sdk",
+  "sdk-extensions": [
+    "org.freedesktop.Sdk.Extension.rust-stable"
+  ],
+  "build-options": {
+    "append-path": "/usr/lib/sdk/rust-stable/bin",
+    "env": {
+      "CARGO_HOME": "/run/build/ward/cargo"
+    }
+  },
+  "command": "ward",
+  "finish-args": [
+    "--share=network",
+    "--share=ipc",
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--device=dri",
+    "--device=all",
+    "--socket=pulseaudio",
+    "--talk-name=org.freedesktop.portal.Desktop",
+    "--talk-name=org.freedesktop.secrets",
+    "--filesystem=xdg-run/pipewire-0",
+    "--talk-name=org.kde.StatusNotifierWatcher",
+    "--own-name=org.kde.StatusNotifierItem-2-1"
+  ],
+  "cleanup": [
+    "/include",
+    "/lib/pkgconfig",
+    "*.a",
+    "*.la"
+  ],
+  "modules": [
+    {
+      "name": "ward",
+      "buildsystem": "simple",
+      "build-commands": [
+        "cargo build --release --offline --locked -p ward-gtk",
+        "./install.sh --prefix /app --no-post --no-system-links --binary target/release/ward"
+      ],
+      "sources": [
+        {
+          "type": "dir",
+          "path": "../..",
+          "skip": [
+            "build",
+            "dist",
+            ".git",
+            "target"
+          ]
+        }
+      ]
+    }
+  ]
+}

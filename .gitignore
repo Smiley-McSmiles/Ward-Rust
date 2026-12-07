@@ -1,0 +1,8 @@
+/target
+/dist
+/build
+/vendor
+/.cargo
+**/*.rs.bk
+*.pdb
+.DS_Store

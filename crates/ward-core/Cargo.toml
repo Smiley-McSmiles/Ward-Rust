@@ -1,0 +1,39 @@
+[package]
+name = "ward-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless Ward XMPP core engine: accounts, chats, MUC, E2EE (PQ/OMEMO/PGP), files, history, calls, notifications"
+
+[dependencies]
+aes-gcm.workspace = true
+base64.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+image.workspace = true
+oo7.workspace = true
+qrcode.workspace = true
+quick-xml.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+futures-core.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+zbus.workspace = true
+zeroize.workspace = true
+ward_pq.workspace = true
+ward-omemo.workspace = true
+ward-xmpp.workspace = true
+ward-storage.workspace = true
+ward-markup.workspace = true
+ward-calls.workspace = true
