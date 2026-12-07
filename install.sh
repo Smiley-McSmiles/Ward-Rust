@@ -440,6 +440,44 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     exit $?
 fi
 
+check_system_build_deps() {
+    missing_sys=""
+    if ! have cc && ! have gcc && ! have clang; then
+        missing_sys="${missing_sys:+$missing_sys, }C compiler (cc/gcc)"
+    fi
+    if ! have pkg-config; then
+        missing_sys="${missing_sys:+$missing_sys, }pkg-config"
+    else
+        for pc in glib-2.0 gtk4 libadwaita-1; do
+            if ! pkg-config --exists "$pc" 2>/dev/null; then
+                missing_sys="${missing_sys:+$missing_sys, }$pc"
+            fi
+        done
+    fi
+    [ -z "$missing_sys" ] && return 0
+
+    warn "Missing system build dependencies: $missing_sys"
+    if [ "$INSTALL_DEPS" -eq 0 ] && confirm_prompt "Install missing system build dependencies via your package manager now?"; then
+        install_distro_deps
+        # Re-check after installing.
+        missing_sys=""
+        if ! have cc && ! have gcc && ! have clang; then
+            missing_sys="${missing_sys:+$missing_sys, }C compiler (cc/gcc)"
+        fi
+        if ! have pkg-config; then
+            missing_sys="${missing_sys:+$missing_sys, }pkg-config"
+        else
+            for pc in glib-2.0 gtk4 libadwaita-1; do
+                if ! pkg-config --exists "$pc" 2>/dev/null; then
+                    missing_sys="${missing_sys:+$missing_sys, }$pc"
+                fi
+            done
+        fi
+        [ -z "$missing_sys" ] && return 0
+    fi
+    die "missing system build dependencies ($missing_sys); run with --install-deps (e.g. sudo ./install.sh --install-deps) or pass --binary /path/to/ward"
+}
+
 # ----------------------------------------------------------------------------
 # Resolve or build the native ward binary
 # ----------------------------------------------------------------------------
@@ -454,6 +492,10 @@ build_or_find_binary() {
         BINARY="$default_bin"
         info "Using built binary: $BINARY"
         return 0
+    fi
+
+    if [ "$NO_DEPS" -eq 0 ]; then
+        check_system_build_deps
     fi
 
     cargo_bin=$(find_rust_tool cargo || true)
