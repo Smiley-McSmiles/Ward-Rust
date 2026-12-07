@@ -132,6 +132,7 @@ build_tar() {
     mkdir -p "$stage_dir"
     tar -C "$ROOT" \
         --exclude=./.git \
+        --exclude=./.flatpak-builder \
         --exclude=./target \
         --exclude=./dist \
         --exclude=./build \
@@ -645,16 +646,113 @@ build_flatpak() {
     mkdir -p "$DIST/recipes/flatpak" "$BUILD/flatpak"
     cp "$ROOT"/packaging/flatpak/*.json "$DIST/recipes/flatpak/"
     have flatpak-builder || skip "flatpak-builder not found; manifest copied to dist/recipes/flatpak/"
-    # Only build if org.gnome.Platform//48 and org.freedesktop.Sdk.Extension.rust-stable are installed or flathub is configured.
-    flatpak remote-list --columns=name 2>/dev/null | grep -qx flathub || \
-        skip "flathub remote not configured; manifest copied to dist/recipes/flatpak/"
+    local install_deps=()
+    if flatpak remote-list --columns=name 2>/dev/null | grep -qx flathub; then
+        install_deps=(--install-deps-from=flathub)
+    fi
     log "flatpak"
     local repo=$BUILD/flatpak/repo
-    flatpak-builder --user --force-clean --repo="$repo" --install-deps-from=flathub \
+    flatpak-builder --user --force-clean --state-dir="$BUILD/flatpak/state" \
+        --repo="$repo" "${install_deps[@]}" \
         "$BUILD/flatpak/build" "$manifest" >"$BUILD/flatpak/build.log" 2>&1 ||
         { tail -n 40 "$BUILD/flatpak/build.log" >&2; exit 1; }
     flatpak build-bundle "$repo" "$DIST/$NAME-$VERSION.flatpak" "$APPID"
-    log "  -> dist/$NAME-$VERSION.flatpak"
+    log "  -> dist/$NAME-$VERSION.flatpak   (install: flatpak install --user dist/$NAME-$VERSION.flatpak)"
+}
+
+# ---------------------------------------------------------------------------------------------- AppImage
+APPIMAGE_RUNTIME_URL=https://github.com/AppImage/type2-runtime/releases/download/continuous
+# Debian 13 (trixie) packages for building the native Rust GTK 4.16+ / libadwaita 1.6+ AppImage
+APPIMAGE_DEB_DEPS="patchelf squashfs-tools curl ca-certificates gcc libc6-dev pkg-config python3
+libgtk-4-dev libadwaita-1-dev librsvg2-common adwaita-icon-theme hicolor-icon-theme
+shared-mime-info dconf-gsettings-backend libglib2.0-bin"
+
+rustc_ok() {
+    local cargo_bin=$1 rustc_bin ver
+    rustc_bin="$(dirname "$cargo_bin")/rustc"
+    [ -x "$rustc_bin" ] || rustc_bin=$(command -v rustc 2>/dev/null || true)
+    [ -n "$rustc_bin" ] && [ -x "$rustc_bin" ] || return 1
+    ver=$("$rustc_bin" --version | awk '{split($2,a,"."); printf "%d%02d", a[1], a[2]}')
+    [ "${ver:-0}" -ge 188 ]
+}
+
+appimage_blocker() {
+    local cargo_bin ma
+    ma=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("MULTIARCH") or "")' 2>/dev/null || true)
+    if [ ! -f /etc/debian_version ] || [ -z "$ma" ] || [ ! -d "/usr/lib/$ma" ]; then
+        echo "this is not Debian or Ubuntu"; return 0
+    fi
+    for t in patchelf mksquashfs curl cc pkg-config; do
+        have "$t" || { echo "$t not found"; return 0; }
+    done
+    pkg-config --atleast-version=4.16 gtk4 2>/dev/null || { echo "gtk4 >= 4.16 dev package not found"; return 0; }
+    pkg-config --atleast-version=1.6 libadwaita-1 2>/dev/null || { echo "libadwaita-1 >= 1.6 dev package not found"; return 0; }
+    cargo_bin=$(find_cargo) || { echo "cargo not found"; return 0; }
+    rustc_ok "$cargo_bin" || { echo "rustc 1.88+ not found"; return 0; }
+    return 0
+}
+
+build_appimage_container() {
+    local engine image owner="" deps=${APPIMAGE_DEB_DEPS//$'\n'/ }
+    engine=$(command -v podman || command -v docker || true)
+    [ -n "$engine" ] || skip "AppImage: $1. Build on Debian 13+ (apt install $deps), or anywhere with podman or docker"
+    image=${APPIMAGE_IMAGE:-docker.io/library/debian:13}
+    log "appimage: $1, so in $image with $(basename "$engine")"
+    case "$engine" in */docker) owner="chown $(id -u):$(id -g) /out/$NAME-$VERSION-*.AppImage" ;; esac
+    local srcstage=$BUILD/appimage-src
+    rm -rf "$srcstage"
+    mkdir -p "$DIST" "$srcstage" "$BUILD/appimage-rustup" "$BUILD/appimage-cargo" "$BUILD/appimage-target"
+    tar -C "$ROOT" --exclude=./build --exclude=./dist --exclude=./.git --exclude=./.flatpak-builder \
+        --exclude=./target --exclude=./vendor -cf - . | tar -C "$srcstage" -xf -
+    "$engine" run --rm -v "$srcstage:/src:Z" -v "$DIST:/out:Z" \
+        -v "$BUILD/appimage-rustup:/rustup:Z" -v "$BUILD/appimage-cargo:/cargo:Z" \
+        -v "$BUILD/appimage-target:/target:Z" "$image" bash -c "set -e
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends $deps >/dev/null
+        export RUSTUP_HOME=/rustup CARGO_HOME=/cargo CARGO_TARGET_DIR=/target
+        export PATH=\"\$CARGO_HOME/bin:\$PATH\"
+        if ! command -v rustc >/dev/null 2>&1 || [ \"\$(rustc --version | awk '{split(\$2,a,\".\"); printf \"%d%02d\", a[1], a[2]}')\" -lt 188 ]; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path >/dev/null
+        fi
+        mkdir -p /tmp/ward
+        tar -C /src -cf - . | tar -C /tmp/ward -xf -
+        cd /tmp/ward
+        cargo build --release --locked -p ward-gtk
+        mkdir -p target/release
+        cp /target/release/ward target/release/ward
+        APPIMAGE_CONTAINER= PKG_BIN_DONE=1 PKG_CHILD=1 ./package.sh appimage
+        cp dist/$NAME-$VERSION-*.AppImage /out/
+        $owner" || exit 1
+}
+
+build_appimage() {
+    [ "$(uname -s)" = Linux ] || skip "AppImages are built on Linux"
+    local why
+    why=$(appimage_blocker)
+    if [ -n "${APPIMAGE_CONTAINER:-}" ] || [ -n "$why" ]; then
+        build_appimage_container "${why:-APPIMAGE_CONTAINER is set}"
+        return 0
+    fi
+    build_host_bin
+    local arch runtime
+    arch=$(uname -m)
+    log "appimage ($arch, native Rust GTK 4)"
+    local appdir=$BUILD/appimage/Ward.AppDir
+    stage "$appdir" /usr
+    python3 "$ROOT/packaging/mkappimage.py" "$appdir"
+    runtime=${APPIMAGE_RUNTIME:-$BUILD/appimage/runtime-$arch}
+    if [ ! -s "$runtime" ]; then
+        curl -fsSL -o "$runtime.part" "$APPIMAGE_RUNTIME_URL/runtime-$arch" && mv "$runtime.part" "$runtime"
+    fi
+    local out=$DIST/$NAME-$VERSION-$arch.AppImage
+    mkdir -p "$DIST"
+    rm -f "$BUILD/appimage/image.squashfs" "$out"
+    mksquashfs "$appdir" "$BUILD/appimage/image.squashfs" -root-owned -noappend -comp zstd -Xcompression-level 19 \
+        -quiet -no-progress >/dev/null
+    cat "$runtime" "$BUILD/appimage/image.squashfs" > "$out"
+    chmod 755 "$out"
+    log "  -> dist/$(basename "$out")   ($(du -h "$out" | cut -f1); run: chmod +x $(basename "$out") && ./$(basename "$out"))"
 }
 
 # ---------------------------------------------------------------------------------------------- Recipes
@@ -683,6 +781,7 @@ Usage: ./package.sh [options]
   --openbsd     OpenBSD port
   --netbsd      NetBSD pkgsrc package
   --flatpak     Flatpak bundle (needs flatpak-builder) and manifest
+  --appimage    AppImage (native Rust + GTK 4/libadwaita; uses podman/docker container on non-Debian hosts)
   --recipes     only the recipes in dist/recipes/
   --container   build inside a Fedora container (podman/docker), e.g. --container --rpm
   --version V   set the version everywhere first (Cargo.toml, man page, metainfo, CHANGELOG)
@@ -697,7 +796,7 @@ release_files() {
     local f
     for f in "$DIST/$SRCNAME.tar.gz" "$DIST/${NAME}_${DEBVER}_"*.deb "$DIST/$NAME-$DEBVER"-1.*.rpm \
              "$DIST/$NAME-$PLAINVER"-1-*.pkg.tar.* "$DIST/$NAME-${PLAINVER}"_1.*.xbps "$DIST/$NAME-$PLAINVER.pkg" \
-             "$DIST/$NAME-$VERSION.flatpak"; do
+             "$DIST/$NAME-$VERSION.flatpak" "$DIST/$NAME-$VERSION"-*.AppImage; do
         case "$f" in
             *-debuginfo-*|*-debugsource-*) continue ;;
         esac
@@ -770,7 +869,7 @@ if [ "${targets[0]}" = all ]; then
     build_host_bin
     build_tar || { warn "tarball failed"; failed+=(tar); }
     export PKG_TAR_DONE=1 PKG_BIN_DONE=1 PKG_CHILD=1
-    for t in deb rpm arch void alpine gentoo freebsd openbsd netbsd recipes; do
+    for t in deb rpm arch void alpine gentoo freebsd openbsd netbsd flatpak appimage recipes; do
         set +e
         bash "$ROOT/package.sh" "$t"
         rc=$?
@@ -804,6 +903,8 @@ for t in "${targets[@]}"; do
         openbsd) build_openbsd ;;
         netbsd) build_netbsd ;;
         flatpak) build_flatpak ;;
+        appimage) build_appimage ;;
+        appimage-deps) echo "${APPIMAGE_DEB_DEPS//$'\n'/ }"; exit 0 ;;
         recipes) build_recipes ;;
         clean) rm -rf "$DIST" "$BUILD"; log "removed dist/ and build/" ;;
         *) echo "unknown target: $t (see ./package.sh --help)" >&2; exit 2 ;;

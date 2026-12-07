@@ -1,0 +1,38 @@
+#!/bin/sh
+# Ward (native Rust + GTK 4) AppImage entry point.
+# Libraries resolve via $ORIGIN DT_RPATH so LD_LIBRARY_PATH stays untouched and
+# child processes (browsers, viewers, AI harnesses) use the host's libraries.
+HERE=$(dirname "$(readlink -f "$0")")
+MA=x86_64-linux-gnu
+for d in "$HERE"/usr/lib/*-linux-gnu*; do
+    [ -d "$d" ] && MA=${d##*/} && break
+done
+LIB=$HERE/usr/lib/$MA
+
+export WARD_APPIMAGE="${APPIMAGE:-$HERE/AppRun}"
+export WARD_SHARE_DIR="$HERE/usr/share/ward"
+export XDG_DATA_DIRS="$HERE/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export GTK_PATH="$LIB/gtk-4.0"
+export GIO_EXTRA_MODULES="$LIB/gio/modules"
+[ -x "$HERE/usr/libexec/gio-launch-desktop" ] &&
+    export GIO_LAUNCH_DESKTOP="$HERE/usr/libexec/gio-launch-desktop"
+
+# GdkPixbuf's loader cache stores absolute paths; rewrite @APPDIR@ for this mount point.
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/ward
+mkdir -p "$cache" 2>/dev/null
+run=${XDG_RUNTIME_DIR:-$cache}
+loaders=$run/ward-appimage-$(printf %s "$HERE" | cksum | cut -d' ' -f1).loaders.cache
+if [ -r "$LIB/gdk-pixbuf-2.0/2.10.0/loaders.cache.in" ]; then
+    sed "s|@APPDIR@|$HERE|g" "$LIB/gdk-pixbuf-2.0/2.10.0/loaders.cache.in" > "$loaders" 2>/dev/null &&
+        export GDK_PIXBUF_MODULE_FILE="$loaders"
+fi
+
+if [ -z "${SSL_CERT_FILE:-}" ]; then
+    for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt \
+             /etc/ssl/ca-bundle.pem /etc/pki/tls/cacert.pem /etc/ssl/cert.pem; do
+        if [ -r "$f" ]; then export SSL_CERT_FILE="$f"; break; fi
+    done
+fi
+[ -z "${SSL_CERT_DIR:-}" ] && [ -d /etc/ssl/certs ] && export SSL_CERT_DIR=/etc/ssl/certs
+
+exec "$HERE/usr/bin/ward" "$@"

@@ -1,7 +1,7 @@
 {
   "id": "io.github.smiley_mcsmiles.Ward",
   "runtime": "org.gnome.Platform",
-  "runtime-version": "48",
+  "runtime-version": "50",
   "sdk": "org.gnome.Sdk",
   "sdk-extensions": [
     "org.freedesktop.Sdk.Extension.rust-stable"
@@ -49,9 +49,12 @@
             "build",
             "dist",
             ".git",
-            "target"
+            "target",
+            "vendor",
+            ".cargo"
           ]
-        }
+        },
+        "cargo-sources.json"
       ]
     }
   ]

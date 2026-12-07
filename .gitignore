@@ -3,6 +3,7 @@
 /build
 /vendor
 /.cargo
+/.flatpak-builder
 **/*.rs.bk
 *.pdb
 .DS_Store
