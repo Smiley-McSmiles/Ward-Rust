@@ -599,15 +599,15 @@ pub static SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
                 ("available", "When available"),
                 ("off", "Off"),
             ]),
-        Spec::new("encryption.protocol", SpecType::Choice, json!("pq"))
+        Spec::new("encryption.protocol", SpecType::Choice, json!("omemo-legacy"))
             .title("Preferred encryption protocol")
-            .subtitle("Protocol to try first for new and default chats; falls back to secondary protocols if the contact does not support it")
+            .subtitle("Default protocol for new chats; selects the lowest compatible method by default, or pick Ward PQ manually per chat")
             .page("encryption")
             .group("Encryption")
             .str_choices(&[
-                ("pq", "PQ (PQXDH + SPQR)"),
+                ("omemo-legacy", "OMEMO (legacy / 0.3)"),
                 ("omemo2", "OMEMO 2"),
-                ("omemo-legacy", "OMEMO (0.3)"),
+                ("pq", "Ward PQ (PQXDH + SPQR)"),
             ]),
         Spec::new("encryption.trust", SpecType::Choice, json!("btbv"))
             .title("Trust new devices")

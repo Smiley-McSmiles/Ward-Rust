@@ -78,23 +78,41 @@ async fn e2e_policy_cascade_errors_and_diagnostics() {
         .await
         .unwrap();
 
-    // Default settings -> always + pq
+    // Default settings -> always + omemo-legacy (lowest compatible by default)
     assert_eq!(core.e2e.policy(&chat), "always");
-    assert_eq!(core.e2e.preferred_protocol(&chat), "pq");
-    assert_eq!(core.e2e.method(&chat), "pq");
+    assert_eq!(core.e2e.preferred_protocol(&chat), "omemo-legacy");
+    assert_eq!(core.e2e.method(&chat), "omemo");
 
-    // If Bob has no PQ devices and has OMEMO devices, cascade falls back to OMEMO.
+    // If Bob has only OMEMO 2 devices, default auto-upgrades to omemo2.
     core.omemo
         .set_cached_devices(aid, "bob@example.com", vec![omemo_device(42, vec![OmemoVersion::Omemo2])]);
     assert_eq!(core.e2e.method(&chat), "omemo");
+    assert_eq!(core.e2e.effective_protocol(&chat), "omemo2");
 
-    // Once Bob advertises a PQ device (persisted + loaded into cache), PQ wins again.
+    // If Bob also has a Legacy OMEMO device, default picks omemo-legacy.
+    core.omemo.set_cached_devices(
+        aid,
+        "bob@example.com",
+        vec![
+            omemo_device(42, vec![OmemoVersion::Omemo2]),
+            omemo_device(43, vec![OmemoVersion::Legacy]),
+        ],
+    );
+    assert_eq!(core.e2e.effective_protocol(&chat), "omemo-legacy");
+
+    // Once Bob also advertises a PQ device, default still stays on OMEMO (lowest compatible),
+    // while manually selecting "pq" uses Ward PQ.
     core.pq
         .storage(aid)
         .upsert_device("bob@example.com", 77, Some("BobPQ"), Some("fp-bob"), None, Some(true), None)
         .await
         .unwrap();
     core.pq.load_cache().await.unwrap();
+    assert_eq!(core.e2e.method(&chat), "omemo");
+
+    core.chats.set_encryption(chat.row.id, "pq").await.unwrap();
+    chat = core.chats.get(chat.row.id).unwrap();
+    assert_eq!(core.e2e.preferred_protocol(&chat), "pq");
     assert_eq!(core.e2e.method(&chat), "pq");
 
     // Explicit per-chat encryption overrides

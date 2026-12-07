@@ -135,7 +135,7 @@ impl E2E {
                 return s;
             }
         }
-        "pq".to_string()
+        "omemo-legacy".to_string()
     }
 
     /// Determine which method will handle this chat: `"pq"` | `"omemo"` | `"pgp"` | `"none"`.
@@ -231,8 +231,10 @@ impl E2E {
                 let pref = self.preferred_protocol(chat);
                 let force = if chat.row.encryption == "omemo2" {
                     "omemo2"
-                } else if pref == "omemo-legacy" {
+                } else if matches!(chat.row.encryption.as_str(), "omemo" | "omemo-legacy") {
                     "omemo-legacy"
+                } else if pref == "omemo-legacy" {
+                    "prefer-legacy"
                 } else {
                     ""
                 };
@@ -365,8 +367,10 @@ impl E2E {
 
         let force = if chat.row.encryption == "omemo2" {
             "omemo2"
-        } else if preferred == "omemo-legacy" {
+        } else if matches!(chat.row.encryption.as_str(), "omemo" | "omemo-legacy") {
             "omemo-legacy"
+        } else if preferred == "omemo-legacy" {
+            "prefer-legacy"
         } else {
             ""
         };

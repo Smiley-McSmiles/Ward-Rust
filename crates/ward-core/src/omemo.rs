@@ -156,7 +156,7 @@ pub struct OmemoService {
     managers: Mutex<HashMap<i64, Arc<OmemoManager<DbOmemoStore>>>>,
     stores: Mutex<HashMap<i64, DbOmemoStore>>,
     devices: RwLock<HashMap<(i64, String), Vec<DeviceInfo>>>,
-    refreshed: RwLock<HashMap<i64, HashSet<String>>>,
+    refreshed: RwLock<HashMap<i64, HashSet<(String, OmemoVersion)>>>,
     heal_cooldowns: Mutex<HashMap<(i64, String, u32), Instant>>,
     history_syncing: RwLock<BTreeSet<i64>>,
     reflections: Mutex<HashMap<String, Vec<String>>>,
@@ -386,12 +386,13 @@ impl OmemoService {
                 .unwrap()
                 .insert((session.account_id, own.to_string()), active);
         }
-        self.refreshed
-            .write()
-            .unwrap()
-            .entry(session.account_id)
-            .or_default()
-            .insert(own.to_string());
+        let mut ref_guard = self.refreshed.write().unwrap();
+        let set = ref_guard.entry(session.account_id).or_default();
+        set.insert((own.to_string(), OmemoVersion::Omemo2));
+        if self.legacy_enabled() {
+            set.insert((own.to_string(), OmemoVersion::Legacy));
+        }
+        drop(ref_guard);
         out
     }
 
@@ -597,7 +598,7 @@ impl OmemoService {
             .unwrap()
             .entry(session.account_id)
             .or_default()
-            .insert(bare.clone());
+            .insert((bare.clone(), version));
         let ts = timestamp_ms();
         for e in &entries {
             let aid = session.account_id;
@@ -631,16 +632,7 @@ impl OmemoService {
             .ensure_manager(session.account_id, &session.jid())
             .await?;
         let bare = bare_jid(jid);
-        if !force
-            && self
-                .refreshed
-                .read()
-                .unwrap()
-                .get(&session.account_id)
-                .is_some_and(|s| s.contains(&bare))
-        {
-            return Ok(mgr.list_devices(&bare)?);
-        }
+        let mut fetched_any = false;
         for (node, ver) in [
             (NS_OMEMO2_DEVICES, OmemoVersion::Omemo2),
             (NS_OMEMO_LEGACY_DEVICES, OmemoVersion::Legacy),
@@ -648,6 +640,17 @@ impl OmemoService {
             if ver == OmemoVersion::Legacy && !self.legacy_enabled() {
                 continue;
             }
+            if !force
+                && self
+                    .refreshed
+                    .read()
+                    .unwrap()
+                    .get(&session.account_id)
+                    .is_some_and(|s| s.contains(&(bare.clone(), ver)))
+            {
+                continue;
+            }
+            fetched_any = true;
             if let Ok(items) = Pep::get_items(session, Some(&bare), node, &[], Some(1)).await {
                 for it in items {
                     if let Some(p) = it.payload
@@ -657,6 +660,15 @@ impl OmemoService {
                     }
                 }
             }
+            self.refreshed
+                .write()
+                .unwrap()
+                .entry(session.account_id)
+                .or_default()
+                .insert((bare.clone(), ver));
+        }
+        if !fetched_any {
+            return Ok(mgr.list_devices(&bare)?);
         }
         self.flush_store(session.account_id).await?;
         let devs = mgr.list_devices(&bare)?;
@@ -665,12 +677,13 @@ impl OmemoService {
             .write()
             .unwrap()
             .insert((session.account_id, bare.clone()), active);
-        self.refreshed
-            .write()
-            .unwrap()
-            .entry(session.account_id)
-            .or_default()
-            .insert(bare);
+        if let Some(core) = self.core() {
+            for chat in core.chats.for_account(session.account_id) {
+                if chat.row.jid == bare {
+                    core.e2e.refresh(chat.row.id);
+                }
+            }
+        }
         Ok(devs)
     }
 
@@ -802,6 +815,11 @@ impl OmemoService {
                 "omemo2"
             } else if matches!(chat.row.encryption.as_str(), "omemo" | "omemo-legacy") {
                 "omemo-legacy"
+            } else if self
+                .core()
+                .is_some_and(|c| c.e2e.preferred_protocol(chat) == "omemo-legacy")
+            {
+                "prefer-legacy"
             } else {
                 ""
             };
@@ -822,6 +840,11 @@ impl OmemoService {
             "omemo2"
         } else if matches!(chat.row.encryption.as_str(), "omemo" | "omemo-legacy") {
             "omemo-legacy"
+        } else if self
+            .core()
+            .is_some_and(|c| c.e2e.preferred_protocol(chat) == "omemo-legacy")
+        {
+            "prefer-legacy"
         } else {
             ""
         };
@@ -836,12 +859,11 @@ impl OmemoService {
     /// Resolve which OMEMO wire version to use when sending to `peer_recipients`.
     ///
     /// - Explicit `force` (`"omemo2"` or `"omemo-legacy"`) always wins.
-    /// - Otherwise, when Legacy OMEMO is enabled and the stanza has a body:
-    ///   if any active, eligible peer device only supports Legacy OMEMO (e.g. Gajim or
-    ///   older Conversations alongside a dual-stack OMEMO 2 device), use Legacy so all
-    ///   of the contact's clients can decrypt the message instead of silently dropping
-    ///   Legacy-only clients.
-    /// - When all active eligible peer devices support OMEMO 2, prefer OMEMO 2.
+    /// - `"prefer-legacy"` (default lowest-compatible mode): selects Legacy OMEMO whenever
+    ///   Legacy is enabled and any eligible peer device supports Legacy (or no peer devices
+    ///   are known yet), falling back to OMEMO 2 only if peer devices are strictly OMEMO 2.
+    /// - `""` (OMEMO 2 / PQ-fallback mode): selects Legacy when any active eligible peer
+    ///   device only supports Legacy (e.g. Gajim), otherwise OMEMO 2.
     pub fn choose_send_version(
         &self,
         account_id: i64,
@@ -855,7 +877,13 @@ impl OmemoService {
         if force == "omemo-legacy" {
             return OmemoVersion::Legacy;
         }
-        if self.legacy_enabled() && has_body && !peer_recipients.is_empty() {
+        if self.legacy_enabled() && has_body {
+            if peer_recipients.is_empty() {
+                if force == "prefer-legacy" {
+                    return OmemoVersion::Legacy;
+                }
+                return OmemoVersion::Omemo2;
+            }
             let btbv_on = self.btbv(account_id);
             let devs_guard = self.devices.read().unwrap();
             let mut peer_has_ns2 = false;
@@ -890,6 +918,13 @@ impl OmemoService {
                         peer_has_legacy_only = true;
                     }
                 }
+            }
+
+            if force == "prefer-legacy" {
+                if peer_has_ns1 || !peer_has_ns2 {
+                    return OmemoVersion::Legacy;
+                }
+                return OmemoVersion::Omemo2;
             }
 
             if peer_has_legacy_only || (!peer_has_ns2 && peer_has_ns1) {

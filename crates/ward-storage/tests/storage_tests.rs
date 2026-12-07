@@ -206,7 +206,7 @@ fn migrations_empty_and_upgraded_python_db() {
 #[test]
 fn schema_defaults_validation_and_settings_broadcast() {
     // Critical defaults from specification
-    assert_eq!(schema::default("encryption.protocol"), Some(json!("pq")));
+    assert_eq!(schema::default("encryption.protocol"), Some(json!("omemo-legacy")));
     assert_eq!(schema::default("encryption.trust"), Some(json!("btbv")));
     assert_eq!(schema::default("appearance.layout"), Some(json!("bubbles")));
     assert_eq!(schema::default("appearance.bubble_color_plain"), Some(json!("#e01b24")));
