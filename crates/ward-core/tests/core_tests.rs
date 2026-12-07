@@ -376,7 +376,7 @@ async fn omemo_device_list_repair_carbon_split_diagnostics_and_heal() {
         OmemoVersion::Legacy
     );
 
-    // Peer supports OMEMO 2 -> choose_send_version prefers Omemo2
+    // Peer supports OMEMO 2 on all devices -> choose_send_version prefers Omemo2
     core.omemo.set_cached_devices(
         aid,
         "bob@example.com",
@@ -386,6 +386,32 @@ async fn omemo_device_list_repair_carbon_split_diagnostics_and_heal() {
         core.omemo
             .choose_send_version(aid, &["bob@example.com".to_string()], "", true),
         OmemoVersion::Omemo2
+    );
+
+    // Mixed peer devices (dual-stack OMEMO 2 + Legacy alongside Legacy-only Gajim) -> selects Legacy
+    core.omemo.set_cached_devices(
+        aid,
+        "bob@example.com",
+        vec![
+            omemo_device(203, vec![OmemoVersion::Omemo2, OmemoVersion::Legacy]),
+            omemo_device(204, vec![OmemoVersion::Legacy]),
+        ],
+    );
+    assert_eq!(
+        core.omemo
+            .choose_send_version(aid, &["bob@example.com".to_string()], "", true),
+        OmemoVersion::Legacy
+    );
+
+    // First-message BTBV: Undecided Legacy-only device still selects Legacy before first send
+    let mut undecided_legacy = omemo_device(205, vec![OmemoVersion::Legacy]);
+    undecided_legacy.trust = ward_omemo::TrustLevel::Undecided;
+    core.omemo
+        .set_cached_devices(aid, "carol@example.com", vec![undecided_legacy]);
+    assert_eq!(
+        core.omemo
+            .choose_send_version(aid, &["carol@example.com".to_string()], "", true),
+        OmemoVersion::Legacy
     );
 
     // Diagnostics & 5-minute self-heal cooldown

@@ -2829,16 +2829,20 @@ impl ConvInner {
             );
         }
 
-        let proto = self.ctx.core.settings.get_str("encryption.protocol");
-        let proto_lbl = match proto.as_str() {
+        let mut default_chat = chat.clone();
+        default_chat.row.encryption = "default".to_string();
+        let effective = self.ctx.core.e2e.effective_protocol(&default_chat);
+        let eff_lbl = match effective {
+            "pq" => "Ward PQ",
             "omemo2" => "OMEMO 2",
-            "omemo-legacy" => "OMEMO",
-            _ => "PQ",
+            "omemo-legacy" => "OMEMO (legacy)",
+            "pgp" => "GPG/PGP",
+            _ => "Off",
         };
-        let def_label = format!("Default ({proto_lbl})");
+        let def_label = format!("Default (Auto — {eff_lbl})");
         let mut choices: Vec<(&str, String)> = vec![("default", def_label)];
         if self.ctx.core.pq.available() || chat.row.encryption == "pq" {
-            choices.push(("pq", "PQ".to_string()));
+            choices.push(("pq", "Ward PQ".to_string()));
         }
         if self.ctx.core.omemo.available() || chat.row.encryption == "omemo2" {
             choices.push(("omemo2", "OMEMO 2".to_string()));
@@ -2846,7 +2850,7 @@ impl ConvInner {
         if (self.ctx.core.omemo.available() && self.ctx.core.omemo.legacy_enabled())
             || matches!(chat.row.encryption.as_str(), "omemo" | "omemo-legacy")
         {
-            choices.push(("omemo-legacy", "OMEMO".to_string()));
+            choices.push(("omemo-legacy", "OMEMO (legacy)".to_string()));
         }
         if self.ctx.core.settings.get_bool("pgp.enabled") && !chat.is_group() {
             choices.push(("pgp", "GPG/PGP".to_string()));

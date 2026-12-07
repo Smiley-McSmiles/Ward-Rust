@@ -217,6 +217,41 @@ impl E2E {
         "omemo"
     }
 
+    /// Resolve the concrete protocol that will actually be used for `chat`:
+    /// `"pq"` | `"omemo2"` | `"omemo-legacy"` | `"pgp"` | `"none"`.
+    pub fn effective_protocol(&self, chat: &ChatRuntime) -> &'static str {
+        match self.method(chat) {
+            "none" => "none",
+            "pgp" => "pgp",
+            "pq" => "pq",
+            _ => {
+                let Some(core) = self.core() else {
+                    return "omemo2";
+                };
+                let pref = self.preferred_protocol(chat);
+                let force = if chat.row.encryption == "omemo2" {
+                    "omemo2"
+                } else if pref == "omemo-legacy" {
+                    "omemo-legacy"
+                } else {
+                    ""
+                };
+                let recips: Vec<String> = if chat.row.chat_type == "groupchat" {
+                    core.muc.encryption_recipients(chat)
+                } else {
+                    vec![chat.row.jid.clone()]
+                };
+                match core
+                    .omemo
+                    .choose_send_version(chat.row.account_id, &recips, force, true)
+                {
+                    ward_omemo::OmemoVersion::Legacy => "omemo-legacy",
+                    ward_omemo::OmemoVersion::Omemo2 => "omemo2",
+                }
+            }
+        }
+    }
+
     pub fn describe(&self, chat: &ChatRuntime) -> (String, String) {
         let meth = self.method(chat);
         if meth == "none" {

@@ -798,7 +798,19 @@ impl OmemoService {
                     "No other members in this group have an encryption key yet".into(),
                 );
             }
-            return ("encrypted".into(), "Encrypted end-to-end with OMEMO".into());
+            let force = if chat.row.encryption == "omemo2" {
+                "omemo2"
+            } else if matches!(chat.row.encryption.as_str(), "omemo" | "omemo-legacy") {
+                "omemo-legacy"
+            } else {
+                ""
+            };
+            let ver = self.choose_send_version(aid, &recips, force, true);
+            let label = match ver {
+                OmemoVersion::Legacy => "Encrypted end-to-end with OMEMO (legacy)",
+                OmemoVersion::Omemo2 => "Encrypted end-to-end with OMEMO 2",
+            };
+            return ("encrypted".into(), label.into());
         }
         if !self.has_peer_devices(aid, &chat.row.jid) {
             return (
@@ -806,12 +818,30 @@ impl OmemoService {
                 "This contact has no OMEMO devices yet".into(),
             );
         }
-        ("encrypted".into(), "Encrypted end-to-end with OMEMO".into())
+        let force = if chat.row.encryption == "omemo2" {
+            "omemo2"
+        } else if matches!(chat.row.encryption.as_str(), "omemo" | "omemo-legacy") {
+            "omemo-legacy"
+        } else {
+            ""
+        };
+        let ver = self.choose_send_version(aid, std::slice::from_ref(&chat.row.jid), force, true);
+        let label = match ver {
+            OmemoVersion::Legacy => "Encrypted end-to-end with OMEMO (legacy)",
+            OmemoVersion::Omemo2 => "Encrypted end-to-end with OMEMO 2",
+        };
+        ("encrypted".into(), label.into())
     }
 
-    /// Resolve version using Python Ward's **legacy carbon split fix**:
-    /// If not forced, legacy is enabled, body is present, and peer recipients are present:
-    /// if NO active peer device supports OMEMO 2 and at least one supports Legacy, force Legacy for the whole stanza.
+    /// Resolve which OMEMO wire version to use when sending to `peer_recipients`.
+    ///
+    /// - Explicit `force` (`"omemo2"` or `"omemo-legacy"`) always wins.
+    /// - Otherwise, when Legacy OMEMO is enabled and the stanza has a body:
+    ///   if any active, eligible peer device only supports Legacy OMEMO (e.g. Gajim or
+    ///   older Conversations alongside a dual-stack OMEMO 2 device), use Legacy so all
+    ///   of the contact's clients can decrypt the message instead of silently dropping
+    ///   Legacy-only clients.
+    /// - When all active eligible peer devices support OMEMO 2, prefer OMEMO 2.
     pub fn choose_send_version(
         &self,
         account_id: i64,
@@ -826,20 +856,43 @@ impl OmemoService {
             return OmemoVersion::Legacy;
         }
         if self.legacy_enabled() && has_body && !peer_recipients.is_empty() {
+            let btbv_on = self.btbv(account_id);
             let devs_guard = self.devices.read().unwrap();
-            let peer_devs: Vec<&DeviceInfo> = peer_recipients
-                .iter()
-                .filter_map(|j| devs_guard.get(&(account_id, bare_jid(j))))
-                .flatten()
-                .filter(|d| d.active && d.trust.is_encrypted_to())
-                .collect();
-            let peer_has_ns2 = peer_devs
-                .iter()
-                .any(|d| d.versions.contains(&OmemoVersion::Omemo2));
-            let peer_has_ns1 = peer_devs
-                .iter()
-                .any(|d| d.versions.contains(&OmemoVersion::Legacy));
-            if !peer_has_ns2 && peer_has_ns1 {
+            let mut peer_has_ns2 = false;
+            let mut peer_has_ns1 = false;
+            let mut peer_has_legacy_only = false;
+
+            for j in peer_recipients {
+                let Some(list) = devs_guard.get(&(account_id, bare_jid(j))) else {
+                    continue;
+                };
+                let has_verified = list
+                    .iter()
+                    .any(|d| d.active && d.trust == TrustLevel::Verified);
+                for d in list {
+                    if !d.active {
+                        continue;
+                    }
+                    let eligible = d.trust.is_encrypted_to()
+                        || (btbv_on && !has_verified && d.trust == TrustLevel::Undecided);
+                    if !eligible {
+                        continue;
+                    }
+                    let has_2 = d.versions.contains(&OmemoVersion::Omemo2);
+                    let has_1 = d.versions.contains(&OmemoVersion::Legacy);
+                    if has_2 {
+                        peer_has_ns2 = true;
+                    }
+                    if has_1 {
+                        peer_has_ns1 = true;
+                    }
+                    if has_1 && !has_2 {
+                        peer_has_legacy_only = true;
+                    }
+                }
+            }
+
+            if peer_has_legacy_only || (!peer_has_ns2 && peer_has_ns1) {
                 return OmemoVersion::Legacy;
             }
         }

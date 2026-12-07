@@ -28,10 +28,10 @@ const NOTIFY_CHOICES: &[(&str, &str)] = &[
 ];
 
 const ENCRYPTION_CHOICES: &[(&str, &str)] = &[
-    ("default", "Default"),
-    ("pq", "PQ"),
+    ("default", "Default (Auto)"),
+    ("pq", "Ward PQ"),
     ("omemo2", "OMEMO 2"),
-    ("omemo-legacy", "OMEMO"),
+    ("omemo-legacy", "OMEMO (legacy)"),
     ("pgp", "GPG/PGP"),
     ("off", "Off"),
 ];
