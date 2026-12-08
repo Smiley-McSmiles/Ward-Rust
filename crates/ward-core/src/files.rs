@@ -280,7 +280,7 @@ impl Files {
             .map(|m| m.len())
             .map_err(|e| CoreError::Other(e.to_string()))?;
 
-        let thumb_path = if let Some(tb) = images::thumbnail(&prepared_path, 240, "webp") {
+        let thumb_path = if let Some(tb) = images::thumbnail(&prepared_path, 480, "webp") {
             let tp = core
                 .paths
                 .thumbnails_cache()
@@ -648,7 +648,7 @@ impl Files {
         if att.thumbnail.is_empty() && att.mime.starts_with("image/") {
             let fp_clone = final_path.clone();
             if let Ok(Some(tb)) =
-                tokio::task::spawn_blocking(move || images::thumbnail(&fp_clone, 240, "webp")).await
+                tokio::task::spawn_blocking(move || images::thumbnail(&fp_clone, 480, "webp")).await
             {
                 let tp = core
                     .paths

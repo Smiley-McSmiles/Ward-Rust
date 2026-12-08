@@ -22,7 +22,7 @@ use ward_storage::colors;
 use crate::context::AppContext;
 
 pub const AVATAR_PIXELS: i32 = 192;
-pub const IMAGE_PIXELS: i32 = 640;
+pub const IMAGE_PIXELS: i32 = 1280;
 const MAX_TEXTURE_COUNT: usize = 200;
 const MAX_TEXTURE_BYTES: usize = 48 * 1024 * 1024;
 const NEGATIVE_TTL: Duration = Duration::from_secs(2);

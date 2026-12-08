@@ -1193,15 +1193,15 @@ impl MessageRow {
         let local = (!att.local_path.is_empty() && Path::new(&att.local_path).exists())
             .then(|| PathBuf::from(&att.local_path));
 
-        if is_image && (thumb.is_some() || local.is_some()) {
-            let img_path = thumb.clone().or_else(|| local.clone()).unwrap();
+        if is_image && (local.is_some() || thumb.is_some()) {
+            let img_path = local.clone().or_else(|| thumb.clone()).unwrap();
             let cached = widgets::cached_texture(&img_path, widgets::IMAGE_PIXELS);
             let pic = gtk::Picture::new();
             pic.set_can_shrink(true);
-            pic.set_content_fit(gtk::ContentFit::Cover);
-            let w = att.width.unwrap_or(320).max(1) as f64;
+            pic.set_content_fit(gtk::ContentFit::Contain);
+            let w = att.width.unwrap_or(360).max(1) as f64;
             let h = att.height.unwrap_or(240).max(1) as f64;
-            let scale = (320.0 / w).min(280.0 / h).min(1.0);
+            let scale = (440.0 / w).min(320.0 / h).min(1.0);
             pic.set_size_request((w * scale).max(80.0) as i32, (h * scale).max(60.0) as i32);
             pic.add_css_class("attachment-image");
 
@@ -1211,7 +1211,7 @@ impl MessageRow {
                 let rw = Rc::downgrade(self);
                 let pw = pic.downgrade();
                 let expected_id = m.row.id;
-                let fallback = if thumb.is_some() { local.clone() } else { None };
+                let fallback = if local.is_some() { thumb.clone() } else { None };
                 widgets::texture_async(&img_path, widgets::IMAGE_PIXELS, move |loaded| {
                     let Some(r) = rw.upgrade() else {
                         return;
