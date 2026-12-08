@@ -357,10 +357,10 @@ build_arch() {
     local args=() d
     for d in "${ARCH_DEPENDS[@]}"; do args+=(--depend "$d"); done
     for d in "${ARCH_OPTDEPENDS[@]}"; do args+=(--optdepend "$d"); done
-    python3 "$ROOT/packaging/mkarch.py" "$root" "$DIST/$NAME-$PLAINVER-1-$arch.pkg.tar.xz" \
+    python3 "$ROOT/packaging/mkarch.py" "$root" "$DIST/$NAME-$PLAINVER-1-Arch-$arch.pkg.tar.xz" \
         --name "$NAME" --version "$PLAINVER" --arch "$arch" --desc "$DESC" --url "$URL" --packager "$MAINT" \
         "${args[@]}" --install "$BUILD/arch/ward.install" >/dev/null
-    log "  -> dist/$NAME-$PLAINVER-1-$arch.pkg.tar.xz   (install: sudo pacman -U ...)"
+    log "  -> dist/$NAME-$PLAINVER-1-Arch-$arch.pkg.tar.xz   (install: sudo pacman -U ...)"
 }
 
 # ---------------------------------------------------------------------------------------------- Void
