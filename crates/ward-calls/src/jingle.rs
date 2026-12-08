@@ -196,6 +196,9 @@ impl IceCandidate {
         );
         if !self.rel_addr.is_empty() {
             s.push_str(&format!(" raddr {} rport {}", self.rel_addr, self.rel_port));
+        } else if matches!(self.cand_type.as_str(), "srflx" | "relay" | "prflx") {
+            let fallback_ip = if self.ip.contains(':') { "::" } else { "0.0.0.0" };
+            s.push_str(&format!(" raddr {fallback_ip} rport 0"));
         }
         s.push_str(&format!(" generation {}", self.generation));
         s

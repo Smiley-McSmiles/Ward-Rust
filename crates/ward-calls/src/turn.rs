@@ -324,7 +324,22 @@ impl TurnCache {
     pub fn get_valid(&self, account_id: i64, now_secs: u64) -> Option<Vec<IceServer>> {
         let (expires_at, list) = self.entries.get(&account_id)?;
         if *expires_at > now_secs {
-            Some(list.iter().map(|d| d.server.clone()).collect())
+            Some(
+                list.iter()
+                    .map(|d| {
+                        let mut srv = d.server.clone();
+                        if matches!(srv.kind.as_str(), "turn" | "turns")
+                            && srv.username.as_deref().unwrap_or("").is_empty()
+                            && let Some(sec) = d.secret.as_deref().filter(|s| !s.is_empty())
+                        {
+                            let (u, p) = time_limited_credentials(sec, 3600, "ward", Some(now_secs));
+                            srv.username = Some(u);
+                            srv.password = Some(p);
+                        }
+                        srv
+                    })
+                    .collect(),
+            )
         } else {
             None
         }
@@ -392,6 +407,7 @@ pub struct TurnRelayClient {
     realm: String,
     nonce: Vec<u8>,
     lifetime: u32,
+    allocated_at: Instant,
     permissions: HashMap<IpAddr, Instant>,
     channels: HashMap<SocketAddr, u16>,
     channel_peers: HashMap<u16, SocketAddr>,
@@ -434,6 +450,7 @@ impl TurnRelayClient {
                 realm: String::new(),
                 nonce: Vec::new(),
                 lifetime,
+                allocated_at: Instant::now(),
                 permissions: HashMap::new(),
                 channels: HashMap::new(),
                 channel_peers: HashMap::new(),
@@ -514,6 +531,7 @@ impl TurnRelayClient {
             realm,
             nonce,
             lifetime,
+            allocated_at: Instant::now(),
             permissions: HashMap::new(),
             channels: HashMap::new(),
             channel_peers: HashMap::new(),
@@ -533,33 +551,40 @@ impl TurnRelayClient {
         self.lifetime
     }
 
-    /// Install or refresh a TURN permission for `peer`'s IP address.
+    /// Install or refresh a TURN permission for `peer`'s IP address (with 438 stale-nonce retry).
     pub async fn create_permission(&mut self, peer: SocketAddr) -> Result<()> {
-        let txid = stun::random_txid();
-        let req = stun::create_permission_request(
-            txid,
-            peer,
-            (!self.username.is_empty()).then_some(self.username.as_str()),
-            (!self.realm.is_empty()).then_some(self.realm.as_str()),
-            (!self.nonce.is_empty()).then_some(self.nonce.as_slice()),
-        );
-        let wire = req.encode(self.key.as_ref().map(|k| &k[..]), false);
-        let resp = stun::exchange_on_udp_socket(
-            &self.socket,
-            self.server_addr,
-            &wire,
-            &txid,
-            Duration::from_secs(5),
-        )
-        .await?;
-        if resp.msg_type != CREATE_PERMISSION_SUCCESS {
+        for attempt in 0..2 {
+            let txid = stun::random_txid();
+            let req = stun::create_permission_request(
+                txid,
+                peer,
+                (!self.username.is_empty()).then_some(self.username.as_str()),
+                (!self.realm.is_empty()).then_some(self.realm.as_str()),
+                (!self.nonce.is_empty()).then_some(self.nonce.as_slice()),
+            );
+            let wire = req.encode(self.key.as_ref().map(|k| &k[..]), false);
+            let resp = stun::exchange_on_udp_socket(
+                &self.socket,
+                self.server_addr,
+                &wire,
+                &txid,
+                Duration::from_secs(5),
+            )
+            .await?;
+            if resp.msg_type == CREATE_PERMISSION_SUCCESS {
+                self.permissions.insert(peer.ip(), Instant::now());
+                return Ok(());
+            }
             let (code, reason) = resp.error_code().unwrap_or((0, String::new()));
+            if code == 438 && attempt == 0 && let Some(fresh) = resp.first(ATTR_NONCE) {
+                self.nonce = fresh.to_vec();
+                continue;
+            }
             return Err(CallError::Ice(format!(
                 "TURN CreatePermission failed ({code}): {reason}"
             )));
         }
-        self.permissions.insert(peer.ip(), Instant::now());
-        Ok(())
+        Err(CallError::Ice("TURN CreatePermission failed after retry".into()))
     }
 
     /// Bind a TURN channel number (`0x4000..=0x7FFE`) to `peer`.
@@ -573,64 +598,90 @@ impl TurnRelayClient {
         } else {
             self.next_channel += 1;
         }
-        let txid = stun::random_txid();
-        let req = stun::channel_bind_request(
-            txid,
-            channel,
-            peer,
-            (!self.username.is_empty()).then_some(self.username.as_str()),
-            (!self.realm.is_empty()).then_some(self.realm.as_str()),
-            (!self.nonce.is_empty()).then_some(self.nonce.as_slice()),
-        );
-        let wire = req.encode(self.key.as_ref().map(|k| &k[..]), false);
-        let resp = stun::exchange_on_udp_socket(
-            &self.socket,
-            self.server_addr,
-            &wire,
-            &txid,
-            Duration::from_secs(5),
-        )
-        .await?;
-        if resp.msg_type != CHANNEL_BIND_SUCCESS {
+        for attempt in 0..2 {
+            let txid = stun::random_txid();
+            let req = stun::channel_bind_request(
+                txid,
+                channel,
+                peer,
+                (!self.username.is_empty()).then_some(self.username.as_str()),
+                (!self.realm.is_empty()).then_some(self.realm.as_str()),
+                (!self.nonce.is_empty()).then_some(self.nonce.as_slice()),
+            );
+            let wire = req.encode(self.key.as_ref().map(|k| &k[..]), false);
+            let resp = stun::exchange_on_udp_socket(
+                &self.socket,
+                self.server_addr,
+                &wire,
+                &txid,
+                Duration::from_secs(5),
+            )
+            .await?;
+            if resp.msg_type == CHANNEL_BIND_SUCCESS {
+                self.channels.insert(peer, channel);
+                self.channel_peers.insert(channel, peer);
+                self.permissions.insert(peer.ip(), Instant::now());
+                return Ok(channel);
+            }
             let (code, reason) = resp.error_code().unwrap_or((0, String::new()));
+            if code == 438 && attempt == 0 && let Some(fresh) = resp.first(ATTR_NONCE) {
+                self.nonce = fresh.to_vec();
+                continue;
+            }
             return Err(CallError::Ice(format!(
                 "TURN ChannelBind failed ({code}): {reason}"
             )));
         }
-        self.channels.insert(peer, channel);
-        self.channel_peers.insert(channel, peer);
-        self.permissions.insert(peer.ip(), Instant::now());
-        Ok(channel)
+        Err(CallError::Ice("TURN ChannelBind failed after retry".into()))
     }
 
     /// Refresh the allocation with `lifetime` seconds (`0` deallocates).
     pub async fn refresh(&mut self, lifetime: u32) -> Result<u32> {
-        let txid = stun::random_txid();
-        let req = stun::refresh_request(
-            txid,
-            lifetime,
-            (!self.username.is_empty()).then_some(self.username.as_str()),
-            (!self.realm.is_empty()).then_some(self.realm.as_str()),
-            (!self.nonce.is_empty()).then_some(self.nonce.as_slice()),
-        );
-        let wire = req.encode(self.key.as_ref().map(|k| &k[..]), false);
-        let resp = stun::exchange_on_udp_socket(
-            &self.socket,
-            self.server_addr,
-            &wire,
-            &txid,
-            Duration::from_secs(5),
-        )
-        .await?;
-        if resp.msg_type != REFRESH_SUCCESS {
+        for attempt in 0..2 {
+            let txid = stun::random_txid();
+            let req = stun::refresh_request(
+                txid,
+                lifetime,
+                (!self.username.is_empty()).then_some(self.username.as_str()),
+                (!self.realm.is_empty()).then_some(self.realm.as_str()),
+                (!self.nonce.is_empty()).then_some(self.nonce.as_slice()),
+            );
+            let wire = req.encode(self.key.as_ref().map(|k| &k[..]), false);
+            let resp = stun::exchange_on_udp_socket(
+                &self.socket,
+                self.server_addr,
+                &wire,
+                &txid,
+                Duration::from_secs(5),
+            )
+            .await?;
+            if resp.msg_type == REFRESH_SUCCESS {
+                let new_lifetime = resp.lifetime().unwrap_or(lifetime);
+                self.lifetime = new_lifetime;
+                self.allocated_at = Instant::now();
+                return Ok(new_lifetime);
+            }
             let (code, reason) = resp.error_code().unwrap_or((0, String::new()));
+            if code == 438 && attempt == 0 && let Some(fresh) = resp.first(ATTR_NONCE) {
+                self.nonce = fresh.to_vec();
+                continue;
+            }
             return Err(CallError::Ice(format!(
                 "TURN Refresh failed ({code}): {reason}"
             )));
         }
-        let new_lifetime = resp.lifetime().unwrap_or(lifetime);
-        self.lifetime = new_lifetime;
-        Ok(new_lifetime)
+        Err(CallError::Ice("TURN Refresh failed after retry".into()))
+    }
+
+    /// Refresh the TURN allocation if more than 75% of its lifetime has elapsed.
+    pub async fn maybe_refresh(&mut self) -> Result<()> {
+        let ttl = u64::from(self.lifetime).max(60);
+        let refresh_after = Duration::from_secs((ttl * 3) / 4);
+        if self.allocated_at.elapsed() >= refresh_after {
+            let target = self.lifetime.max(300);
+            let _ = self.refresh(target).await?;
+        }
+        Ok(())
     }
 
     /// Deallocate the TURN relay session (`Refresh` with lifetime 0).
@@ -639,14 +690,19 @@ impl TurnRelayClient {
         Ok(())
     }
 
-    /// Relay `data` to `peer` (uses ChannelData if bound, otherwise Send Indication after creating permission).
+    /// Relay `data` to `peer` (uses ChannelData if bound, otherwise Send Indication after creating/refreshing permission).
     pub async fn send_to(&mut self, peer: SocketAddr, data: &[u8]) -> Result<()> {
         if let Some(&ch) = self.channels.get(&peer) {
             let frame = stun::encode_channel_data(ch, data);
             self.socket.send_to(&frame, self.server_addr).await?;
             return Ok(());
         }
-        if !self.permissions.contains_key(&peer.ip()) {
+        // RFC 5766 §8 permissions expire after 300s; refresh proactively at 240s.
+        let need_perm = self
+            .permissions
+            .get(&peer.ip())
+            .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(240));
+        if need_perm {
             self.create_permission(peer).await?;
         }
         let ind = stun::send_indication(peer, data).encode(None, false);

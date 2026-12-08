@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/smiley-mcsmiles/Ward-Rust/releases"><img src="https://img.shields.io/badge/version-1.1.4-blue.svg?style=flat-square" alt="Version 1.1.4"></a>
+  <a href="https://github.com/smiley-mcsmiles/Ward-Rust/releases"><img src="https://img.shields.io/badge/version-1.1.5-blue.svg?style=flat-square" alt="Version 1.1.5"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg?style=flat-square" alt="MIT License"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-2024%20edition-orange.svg?style=flat-square" alt="Rust 2024 Edition"></a>
   <a href="https://gtk.org"><img src="https://img.shields.io/badge/toolkit-GTK4%20%7C%20Libadwaita-red.svg?style=flat-square" alt="GTK4 Libadwaita"></a>
@@ -48,10 +48,10 @@ Ward-Rust runs on any Linux distribution and on FreeBSD, OpenBSD, and NetBSD wit
 
 | System | How |
 | --- | --- |
-| Debian 13+, Ubuntu 24.04+, Mint 22+, Pop!_OS | `sudo apt install ./ward_1.1.4_amd64.deb` |
-| Fedora 40+, RHEL 10, openSUSE | `sudo dnf install ./ward-1.1.4-1.x86_64.rpm` (`zypper install` on openSUSE) |
-| Arch, Manjaro, EndeavourOS | `sudo pacman -U ward-1.1.4-1-x86_64.pkg.tar.xz`, or the `PKGBUILD` in `dist/recipes/arch/` |
-| Flatpak | `flatpak install --user ward-1.1.4.flatpak` (or build from `packaging/flatpak/`) |
+| Debian 13+, Ubuntu 24.04+, Mint 22+, Pop!_OS | `sudo apt install ./ward_1.1.5_amd64.deb` |
+| Fedora 40+, RHEL 10, openSUSE | `sudo dnf install ./ward-1.1.5-1.x86_64.rpm` (`zypper install` on openSUSE) |
+| Arch, Manjaro, EndeavourOS | `sudo pacman -U ward-1.1.5-1-x86_64.pkg.tar.xz`, or the `PKGBUILD` in `dist/recipes/arch/` |
+| Flatpak | `flatpak install --user ward-1.1.5.flatpak` (or build from `packaging/flatpak/`) |
 | Void | `./package.sh void` (`xbps-install -R dist ward`), or `dist/recipes/void/template` |
 | Alpine, postmarketOS | `dist/recipes/alpine/APKBUILD` (`abuild -r`) |
 | Gentoo | `dist/recipes/gentoo/net-im/ward/` in a local overlay |

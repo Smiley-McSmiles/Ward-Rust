@@ -77,6 +77,15 @@
     <keyword>Messenger</keyword>
   </keywords>
   <releases>
+    <release version="1.1.5" date="2026-12-08">
+      <description>
+        <ul>
+          <li>Fix Ward-to-Ward voice and video calls failing to connect: wire MediaSession ICE/DTLS event pumping to transition calls to Active, trickle transport-info candidates, route TURN relay packets when relay_only is off, and advertise Jingle/JMI features in disco#info</li>
+          <li>Add live Linux voice call audio capture, Opus encoding/decoding, and playback via libopus and PipeWire/PulseAudio</li>
+          <li>Fix Ward PQ bundle fetching before BTBV on fresh installs and auto-unhighlight jumped-to reply messages</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.4" date="2026-12-06">
       <description>
         <ul>

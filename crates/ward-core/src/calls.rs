@@ -13,8 +13,8 @@ use ward_calls::turn::{
     build_extdisco_request, credentials_for, parse_manual, TurnCache, NS_EXTDISCO1,
 };
 use ward_calls::{
-    CallCoordinator, CallEndReason, CallEvent, CallInfo, CallState, IceServer, OutboundSignal,
-    NS_EXTDISCO,
+    CallCoordinator, CallEndReason, CallEvent, CallInfo, CallState, IceServer,
+    MediaConnectionState, MediaEvent, OutboundSignal, NS_EXTDISCO,
 };
 use ward_storage::util::bare_jid;
 use ward_storage::NewMessage;
@@ -35,6 +35,7 @@ pub struct CallService {
     coordinator: Mutex<CallCoordinator>,
     turn_cache: Mutex<TurnCache>,
     timers: Mutex<HashMap<(i64, String), JoinHandle<()>>>,
+    media_pumps: Mutex<HashMap<(i64, String), JoinHandle<()>>>,
     traces: RwLock<HashMap<(i64, String), Vec<String>>>,
 }
 
@@ -45,6 +46,7 @@ impl CallService {
             coordinator: Mutex::new(CallCoordinator::new(Vec::new(), false)),
             turn_cache: Mutex::new(TurnCache::new()),
             timers: Mutex::new(HashMap::new()),
+            media_pumps: Mutex::new(HashMap::new()),
             traces: RwLock::new(HashMap::new()),
         }
     }
@@ -79,6 +81,7 @@ impl CallService {
                                 duration_secs,
                             } => {
                                 core.calls.cancel_timer(info.account_id, &info.sid).await;
+                                core.calls.cancel_media_pump(info.account_id, &info.sid).await;
                                 let dur = if info.end_reason == Some(CallEndReason::Ended) {
                                     duration_secs
                                 } else {
@@ -245,12 +248,29 @@ impl CallService {
 
     async fn sync_ice_config(&self, session: &AccountSession) {
         let servers = self.refresh_turn(session).await;
-        let relay_only = self
+        let (relay_only, mic_gain, speaker_gain) = self
             .core()
-            .is_some_and(|c| c.settings.get_bool("calls.relay_only"));
+            .map(|c| {
+                let r = c.settings.get_bool("calls.relay_only");
+                let mg = (c.settings.get_i64("calls.mic_gain").clamp(0, 400) as f32) / 100.0;
+                let sg = (c.settings.get_i64("calls.speaker_gain").clamp(0, 400) as f32) / 100.0;
+                (r, if mg == 0.0 && c.settings.get_i64("calls.mic_gain") <= 0 { 1.0 } else { mg },
+                    if sg == 0.0 && c.settings.get_i64("calls.speaker_gain") <= 0 { 1.0 } else { sg })
+            })
+            .unwrap_or((false, 1.0, 1.0));
         let mut coord = self.coordinator.lock().await;
         coord.set_ice_servers(servers);
         coord.set_relay_only(relay_only);
+        coord.set_gains(mic_gain, speaker_gain);
+    }
+
+    pub async fn update_gains(&self) {
+        let Some(core) = self.core() else {
+            return;
+        };
+        let mg = (core.settings.get_i64("calls.mic_gain").clamp(0, 400) as f32) / 100.0;
+        let sg = (core.settings.get_i64("calls.speaker_gain").clamp(0, 400) as f32) / 100.0;
+        self.coordinator.lock().await.set_gains(mg, sg);
     }
 
     pub async fn start_call(
@@ -306,13 +326,24 @@ impl CallService {
             .get_call(account_id, sid)
             .is_some_and(|c| c.offer.is_some());
         if has_offer {
-            let answer_sig = self
+            let answer_res = self
                 .coordinator
                 .lock()
                 .await
                 .answer_media(account_id, sid, &bound_jid)
-                .await?;
-            self.dispatch_signals(&session, vec![answer_sig]).await;
+                .await;
+            match answer_res {
+                Ok(answer_sig) => {
+                    self.spawn_media_pump(account_id, sid).await;
+                    self.dispatch_signals(&session, vec![answer_sig]).await;
+                }
+                Err(e) => {
+                    tracing::warn!(account_id, sid, error = %e, "answer_media failed in accept()");
+                    self.fail_call(&session, account_id, sid, "failed-application", &e.to_string())
+                        .await;
+                    return Err(e.into());
+                }
+            }
         }
         self.arm_connect_timeout(account_id, sid).await;
         Ok(())
@@ -427,15 +458,34 @@ impl CallService {
                 if should_init {
                     self.sync_ice_config(session).await;
                     let bound = session.bound_jid();
-                    if let Ok(sig) = self
+                    let init_res = self
                         .coordinator
                         .lock()
                         .await
                         .initiate_media(session.account_id, &sid, &bound)
-                        .await
-                    {
-                        self.dispatch_signals(session, vec![sig]).await;
-                        self.arm_connect_timeout(session.account_id, &sid).await;
+                        .await;
+                    match init_res {
+                        Ok(sig) => {
+                            self.spawn_media_pump(session.account_id, &sid).await;
+                            self.dispatch_signals(session, vec![sig]).await;
+                            self.arm_connect_timeout(session.account_id, &sid).await;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                account_id = session.account_id,
+                                sid = %sid,
+                                error = %e,
+                                "initiate_media failed"
+                            );
+                            self.fail_call(
+                                session,
+                                session.account_id,
+                                &sid,
+                                "failed-application",
+                                &e.to_string(),
+                            )
+                            .await;
+                        }
                     }
                 }
             }
@@ -481,23 +531,58 @@ impl CallService {
         if outcome.should_answer {
             self.sync_ice_config(session).await;
             let bound = session.bound_jid();
-            if let Ok(sig) = self
+            let answer_res = self
                 .coordinator
                 .lock()
                 .await
                 .answer_media(session.account_id, &sid, &bound)
-                .await
-            {
-                self.dispatch_signals(session, vec![sig]).await;
-                self.arm_connect_timeout(session.account_id, &sid).await;
+                .await;
+            match answer_res {
+                Ok(sig) => {
+                    self.spawn_media_pump(session.account_id, &sid).await;
+                    self.dispatch_signals(session, vec![sig]).await;
+                    self.arm_connect_timeout(session.account_id, &sid).await;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        account_id = session.account_id,
+                        sid = %sid,
+                        error = %e,
+                        "answer_media failed"
+                    );
+                    self.fail_call(
+                        session,
+                        session.account_id,
+                        &sid,
+                        "failed-application",
+                        &e.to_string(),
+                    )
+                    .await;
+                }
             }
         } else if outcome.should_apply_answer {
-            let _ = self
+            let apply_res = self
                 .coordinator
                 .lock()
                 .await
                 .apply_remote_answer(session.account_id, &sid, jingle_el)
                 .await;
+            if let Err(e) = apply_res {
+                tracing::warn!(
+                    account_id = session.account_id,
+                    sid = %sid,
+                    error = %e,
+                    "apply_remote_answer failed"
+                );
+                self.fail_call(
+                    session,
+                    session.account_id,
+                    &sid,
+                    "failed-application",
+                    &e.to_string(),
+                )
+                .await;
+            }
         } else if jingle_el.attr("action") == Some("session-initiate")
             && self
                 .coordinator
@@ -535,12 +620,184 @@ impl CallService {
                     if let Some(ref core) = core_opt
                         && let Some(s) = core.sessions.get(session.account_id)
                     {
+                        let action = jingle.attr("action").unwrap_or("unknown").to_string();
+                        let sid_str = jingle.attr("sid").unwrap_or("").to_string();
                         tokio::spawn(async move {
-                            let _ = s.iq("set", Some(&to), jingle, Duration::from_secs(20)).await;
+                            if let Err(e) =
+                                s.iq("set", Some(&to), jingle, Duration::from_secs(20)).await
+                            {
+                                tracing::warn!(
+                                    sid = %sid_str,
+                                    action = %action,
+                                    to = %to,
+                                    error = %e,
+                                    "Jingle IQ set failed"
+                                );
+                            }
                         });
                     }
                 }
             }
+        }
+    }
+
+    async fn fail_call(
+        &self,
+        session: &AccountSession,
+        account_id: i64,
+        sid: &str,
+        jingle_reason: &str,
+        detail: &str,
+    ) {
+        let term = self
+            .coordinator
+            .lock()
+            .await
+            .build_terminate_signal(account_id, sid, jingle_reason);
+        if let Some(sig) = term {
+            self.dispatch_signals(session, vec![sig]).await;
+        }
+        self.coordinator
+            .lock()
+            .await
+            .on_media_failed(account_id, sid, detail)
+            .await;
+    }
+
+    /// Subscribe to a call's `MediaSession` events so ICE+DTLS connection transitions
+    /// the call to `Active`, starts live audio I/O, trickles local candidates, and
+    /// propagates media errors instead of letting the connect timer expire.
+    async fn spawn_media_pump(&self, account_id: i64, sid: &str) {
+        self.cancel_media_pump(account_id, sid).await;
+        let sub = self
+            .coordinator
+            .lock()
+            .await
+            .subscribe_media(account_id, sid);
+        let Some((mut rx, initial_state)) = sub else {
+            return;
+        };
+        let weak = self.core.clone();
+        let sid_owned = sid.to_string();
+        let h = tokio::spawn(async move {
+            let mut connected_handled = false;
+            if matches!(
+                initial_state,
+                MediaConnectionState::Connected | MediaConnectionState::Completed
+            ) && let Some(core) = weak.upgrade()
+            {
+                connected_handled = true;
+                Self::handle_media_connected(&core, account_id, &sid_owned).await;
+            }
+            loop {
+                match rx.recv().await {
+                    Ok(MediaEvent::StateChanged(
+                        MediaConnectionState::Connected | MediaConnectionState::Completed,
+                    )) => {
+                        if !connected_handled
+                            && let Some(core) = weak.upgrade()
+                        {
+                            connected_handled = true;
+                            Self::handle_media_connected(&core, account_id, &sid_owned).await;
+                        }
+                    }
+                    Ok(MediaEvent::LocalCandidate {
+                        mid,
+                        candidate_sdp,
+                        ..
+                    }) => {
+                        let Some(core) = weak.upgrade() else {
+                            break;
+                        };
+                        let sig = core
+                            .calls
+                            .coordinator
+                            .lock()
+                            .await
+                            .build_local_candidate_signal(
+                                account_id,
+                                &sid_owned,
+                                &mid,
+                                &candidate_sdp,
+                            );
+                        if let (Some(sig), Some(sess)) = (sig, core.sessions.get(account_id)) {
+                            core.calls.dispatch_signals(&sess, vec![sig]).await;
+                        }
+                    }
+                    Ok(MediaEvent::StateChanged(MediaConnectionState::Failed)) => {
+                        let Some(core) = weak.upgrade() else {
+                            break;
+                        };
+                        tracing::warn!(account_id, sid = %sid_owned, "call media ICE failed");
+                        if let Some(sess) = core.sessions.get(account_id) {
+                            core.calls
+                                .fail_call(
+                                    &sess,
+                                    account_id,
+                                    &sid_owned,
+                                    "connectivity-error",
+                                    "ICE connection failed",
+                                )
+                                .await;
+                        } else {
+                            core.calls
+                                .coordinator
+                                .lock()
+                                .await
+                                .on_media_failed(account_id, &sid_owned, "connectivity-error")
+                                .await;
+                        }
+                        break;
+                    }
+                    Ok(MediaEvent::Error(err)) => {
+                        let Some(core) = weak.upgrade() else {
+                            break;
+                        };
+                        tracing::warn!(account_id, sid = %sid_owned, error = %err, "call media error");
+                        if let Some(sess) = core.sessions.get(account_id) {
+                            core.calls
+                                .fail_call(&sess, account_id, &sid_owned, "failed-application", &err)
+                                .await;
+                        } else {
+                            core.calls
+                                .coordinator
+                                .lock()
+                                .await
+                                .on_media_failed(account_id, &sid_owned, &err)
+                                .await;
+                        }
+                        break;
+                    }
+                    Ok(MediaEvent::Closed) => break,
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        self.media_pumps
+            .lock()
+            .await
+            .insert((account_id, sid.to_string()), h);
+    }
+
+    async fn handle_media_connected(core: &Arc<Core>, account_id: i64, sid: &str) {
+        core.calls.cancel_timer(account_id, sid).await;
+        let mic_dev = core.settings.get_str("calls.mic_device");
+        let spk_dev = core.settings.get_str("calls.speaker_device");
+        let mut coord = core.calls.coordinator.lock().await;
+        coord.on_media_connected(account_id, sid);
+        coord.start_media_audio(account_id, sid, &mic_dev, &spk_dev);
+    }
+
+    async fn cancel_media_pump(&self, account_id: i64, sid: &str) {
+        if let Some(h) = self
+            .media_pumps
+            .lock()
+            .await
+            .remove(&(account_id, sid.to_string()))
+        {
+            h.abort();
         }
     }
 

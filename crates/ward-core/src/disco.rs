@@ -181,6 +181,11 @@ impl DiscoService {
         .map(String::from)
         .collect();
         if let Some(c) = self.core() {
+            if c.settings.get_bool("calls.enabled") {
+                for f in ward_calls::jingle::FEATURES {
+                    features.insert((*f).to_string());
+                }
+            }
             for n in c.pep.interests() {
                 features.insert(format!("{n}+notify"));
             }

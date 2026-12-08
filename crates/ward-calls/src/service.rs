@@ -9,7 +9,7 @@ use uuid::Uuid;
 use ward_xmpp::{Element, Jid, Node};
 
 use crate::jingle::{self, IceCandidate, JingleAction, JmiKind, NS_ICE_UDP};
-use crate::media::{MediaConfig, MediaSession};
+use crate::media::{MediaConfig, MediaConnectionState, MediaEvent, MediaSession};
 use crate::{CallEndReason, CallError, CallInfo, CallState, IceServer, Result};
 
 /// Seconds an unanswered call rings before timing out.
@@ -179,6 +179,8 @@ pub struct CallCoordinator {
     calls: HashMap<(i64, String), CallSession>,
     ice_servers: Vec<IceServer>,
     relay_only: bool,
+    mic_gain: f32,
+    speaker_gain: f32,
     events_tx: broadcast::Sender<CallEvent>,
 }
 
@@ -189,6 +191,8 @@ impl CallCoordinator {
             calls: HashMap::new(),
             ice_servers,
             relay_only,
+            mic_gain: 1.0,
+            speaker_gain: 1.0,
             events_tx,
         }
     }
@@ -203,6 +207,101 @@ impl CallCoordinator {
 
     pub fn set_relay_only(&mut self, relay_only: bool) {
         self.relay_only = relay_only;
+    }
+
+    pub fn set_gains(&mut self, mic_gain: f32, speaker_gain: f32) {
+        self.mic_gain = mic_gain.max(0.0);
+        self.speaker_gain = speaker_gain.max(0.0);
+        for call in self.calls.values() {
+            if let Some(ms) = &call.media_session {
+                ms.set_mic_gain(self.mic_gain);
+                ms.set_speaker_gain(self.speaker_gain);
+            }
+        }
+    }
+
+    pub fn subscribe_media(
+        &self,
+        account_id: i64,
+        sid: &str,
+    ) -> Option<(broadcast::Receiver<MediaEvent>, MediaConnectionState)> {
+        let call = self.calls.get(&(account_id, sid.to_string()))?;
+        let ms = call.media_session.as_ref()?;
+        Some((ms.subscribe(), ms.state()))
+    }
+
+    pub fn start_media_audio(
+        &self,
+        account_id: i64,
+        sid: &str,
+        mic_device: &str,
+        speaker_device: &str,
+    ) {
+        if let Some(call) = self.calls.get(&(account_id, sid.to_string()))
+            && let Some(ms) = &call.media_session
+        {
+            ms.start_audio_io(mic_device, speaker_device);
+        }
+    }
+
+    pub fn build_local_candidate_signal(
+        &self,
+        account_id: i64,
+        sid: &str,
+        mid: &str,
+        candidate_sdp: &str,
+    ) -> Option<OutboundSignal> {
+        let call = self.calls.get(&(account_id, sid.to_string()))?;
+        if !call.signalled || !call.is_active() {
+            return None;
+        }
+        let cand = IceCandidate::from_sdp(candidate_sdp)?;
+        if !cand.protocol.eq_ignore_ascii_case("udp") {
+            return None;
+        }
+        let content_name = if call.local_ice.contains_key(mid) {
+            mid.to_string()
+        } else {
+            call.local_names
+                .first()
+                .cloned()
+                .unwrap_or_else(|| mid.to_string())
+        };
+        let (ufrag, pwd) = call
+            .local_ice
+            .get(&content_name)
+            .or_else(|| call.local_ice.values().next())
+            .cloned()
+            .unwrap_or_default();
+        let to = call
+            .info
+            .remote_full_jid
+            .clone()
+            .unwrap_or_else(|| call.info.peer_jid.clone());
+        let jingle = jingle::transport_info(sid, &content_name, &ufrag, &pwd, &cand);
+        Some(OutboundSignal::IqSet { to, jingle })
+    }
+
+    /// Build a `session-terminate` IQ signal for a call that failed during media setup/ICE.
+    pub fn build_terminate_signal(
+        &self,
+        account_id: i64,
+        sid: &str,
+        reason: &str,
+    ) -> Option<OutboundSignal> {
+        let call = self.calls.get(&(account_id, sid.to_string()))?;
+        if !call.is_active() {
+            return None;
+        }
+        let to = call
+            .info
+            .remote_full_jid
+            .clone()
+            .unwrap_or_else(|| call.info.peer_jid.clone());
+        Some(OutboundSignal::IqSet {
+            to,
+            jingle: jingle::session_terminate(sid, reason, None),
+        })
     }
 
     pub fn get_call(&self, account_id: i64, sid: &str) -> Option<&CallSession> {
@@ -764,6 +863,8 @@ impl CallCoordinator {
             receive_video: has_video,
             ice_servers,
             relay_only,
+            mic_gain: self.mic_gain,
+            speaker_gain: self.speaker_gain,
             ..Default::default()
         })
         .await?;
@@ -771,9 +872,13 @@ impl CallCoordinator {
         let offer_sdp = ms.create_offer().await?;
         let jingle_stanza = jingle::session_initiate(sid, initiator_jid, &offer_sdp, true)?;
         let local_names = learn_local_names(&offer_sdp);
+        let local_ice = learn_local_ice(&offer_sdp);
 
         if let Some(c) = self.calls.get_mut(&(account_id, sid.to_string())) {
+            ms.set_muted(c.info.muted);
+            ms.set_camera(c.info.camera_enabled);
             c.local_names = local_names;
+            c.local_ice = local_ice;
             c.signalled = true;
             c.media_session = Some(ms);
         }
@@ -821,6 +926,8 @@ impl CallCoordinator {
             receive_video,
             ice_servers,
             relay_only,
+            mic_gain: self.mic_gain,
+            speaker_gain: self.speaker_gain,
             ..Default::default()
         })
         .await?;
@@ -828,9 +935,13 @@ impl CallCoordinator {
         let answer_sdp = ms.accept_offer(&offer_sdp).await?;
         let jingle_accept = jingle::session_accept(sid, responder_jid, &answer_sdp, true)?;
         let local_names = learn_local_names(&answer_sdp);
+        let local_ice = learn_local_ice(&answer_sdp);
 
         let pending_remote = if let Some(c) = self.calls.get_mut(&(account_id, sid.to_string())) {
+            ms.set_muted(c.info.muted);
+            ms.set_camera(c.info.camera_enabled);
             c.local_names = local_names;
+            c.local_ice = local_ice;
             c.described = true;
             c.signalled = true;
             c.media_session = Some(ms);
@@ -1148,6 +1259,19 @@ fn learn_local_names(sdp_text: &str) -> Vec<String> {
         .iter()
         .map(|m| m.mid().to_string())
         .collect()
+}
+
+fn learn_local_ice(sdp_text: &str) -> HashMap<String, (String, String)> {
+    let sdp = jingle::parse_sdp(sdp_text);
+    let sess_ufrag = sdp.get("ice-ufrag").unwrap_or("");
+    let sess_pwd = sdp.get("ice-pwd").unwrap_or("");
+    let mut out = HashMap::new();
+    for m in &sdp.media {
+        let ufrag = m.get("ice-ufrag").unwrap_or(sess_ufrag).to_string();
+        let pwd = m.get("ice-pwd").unwrap_or(sess_pwd).to_string();
+        out.insert(m.mid().to_string(), (ufrag, pwd));
+    }
+    out
 }
 
 fn bare_jid(raw: &str) -> String {

@@ -618,7 +618,7 @@ fn route_client_stanza(
     el: &Element,
 ) {
     match el.name.as_str() {
-        "iq" => route_iq(state, out_tx, bare, el),
+        "iq" => route_iq(state, out_tx, bare, full, el),
         "presence" => route_presence(state, out_tx, bare, full, el),
         "message" => route_message(state, bare, full, el),
         _ => {}
@@ -629,14 +629,31 @@ fn route_iq(
     state: &Arc<Mutex<MockState>>,
     out_tx: &mpsc::UnboundedSender<String>,
     bare: &str,
+    full: &str,
     el: &Element,
 ) {
     let iq_type = el.attr("type").unwrap_or("");
+    let id = el.attr("id").unwrap_or("");
+    let to = el.attr("to").unwrap_or("");
+    let to_bare = to.split('/').next().unwrap_or(to);
+
+    // Forward client-to-client Jingle IQs and IQ result/error replies addressed to another client.
+    if !to_bare.is_empty() && to_bare != bare {
+        let target_tx = state.lock().unwrap().clients.get(to_bare).cloned();
+        if let Some(tx) = target_tx
+            && (el.child("jingle", ward_calls::NS_JINGLE).is_some()
+                || matches!(iq_type, "result" | "error"))
+        {
+            let mut fwd = el.clone();
+            fwd.attrs.insert("from".into(), full.to_string());
+            let _ = tx.send(fwd.to_xml());
+            return;
+        }
+    }
+
     if iq_type != "get" && iq_type != "set" {
         return;
     }
-    let id = el.attr("id").unwrap_or("");
-    let to = el.attr("to").unwrap_or("");
 
     if el.child("ping", "urn:xmpp:ping").is_some() {
         let mut res = Element::new("iq", NS_CLIENT)
@@ -1699,4 +1716,171 @@ async fn dryrun_9_scheduled_fts5_retention_files_jingle_calls() {
     call_pump.abort();
 
     core.shutdown().await;
+}
+
+#[tokio::test]
+async fn dryrun_10_two_party_jingle_call_reaches_active_and_disco_features() {
+    let tmp_a = TempDirGuard::new("t10a");
+    let tmp_b = TempDirGuard::new("t10b");
+    let server = MockXmppServer::start().await;
+    server.set_roster("alice@example.com", vec![("bob@example.com", "Bob", "both")]);
+    server.set_roster("bob@example.com", vec![("alice@example.com", "Alice", "both")]);
+
+    let core_a = Core::new_in_memory(tmp_a.paths()).unwrap();
+    let core_b = Core::new_in_memory(tmp_b.paths()).unwrap();
+    let _ = core_a.settings.set("calls.discover", json!(false));
+    let _ = core_b.settings.set("calls.discover", json!(false));
+    let _ = core_a.settings.set("calls.stun", json!(""));
+    let _ = core_b.settings.set("calls.stun", json!(""));
+
+    // 1) Verify disco#info advertises all Jingle & JMI features when calls.enabled is true.
+    let our_info = core_a.disco.our_info("");
+    for feat in ward_calls::jingle::FEATURES {
+        assert!(
+            our_info.features.contains(*feat),
+            "disco#info must advertise call feature {feat}"
+        );
+    }
+
+    let aid = server.connect_account(&core_a, "alice@example.com", "pw").await;
+    let bid = server.connect_account(&core_b, "bob@example.com", "pw").await;
+
+    let pump_a = core_a.calls.start_event_pump().await;
+    let pump_b = core_b.calls.start_event_pump().await;
+
+    let ev_a = core_a.subscribe();
+    let mut ev_b = core_b.subscribe();
+
+    // 2) Alice calls Bob -> Bob gets Incoming -> Bob accepts -> BOTH reach CallState::Active!
+    let call_a = core_a
+        .calls
+        .start_call(aid, "bob@example.com", false)
+        .await
+        .unwrap();
+    let sid = call_a.sid.clone();
+    assert_eq!(call_a.state, CallState::Proposing);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(CoreEvent::CallUpdated(info)) = ev_b.recv().await
+                && info.sid == sid
+                && info.state == CallState::Incoming
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("Bob should receive Incoming call");
+
+    core_b.calls.accept(bid, &sid, Some(false)).await.unwrap();
+
+    let wait_active = |mut rx: broadcast::Receiver<CoreEvent>, sid: String, who: &'static str| async move {
+        loop {
+            match rx.recv().await {
+                Ok(CoreEvent::CallUpdated(info)) if info.sid == sid => {
+                    if info.state == CallState::Active {
+                        return;
+                    }
+                    assert_ne!(
+                        info.state,
+                        CallState::Ended,
+                        "{who} call ended unexpectedly before Active: {info:?}"
+                    );
+                }
+                Ok(_) => continue,
+                Err(e) => panic!("{who} event error: {e}"),
+            }
+        }
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            wait_active(ev_a, sid.clone(), "Alice"),
+            wait_active(ev_b, sid.clone(), "Bob"),
+        );
+    })
+    .await
+    .expect("Both Alice and Bob MUST transition to CallState::Active over real XMPP + str0m ICE/DTLS");
+
+    assert_eq!(
+        core_a.calls.get_call_info(aid, &sid).await.map(|c| c.state),
+        Some(CallState::Active)
+    );
+    assert_eq!(
+        core_b.calls.get_call_info(bid, &sid).await.map(|c| c.state),
+        Some(CallState::Active)
+    );
+
+    // 3) Alice hangs up -> Bob's call ends cleanly too
+    let mut ev_b2 = core_b.subscribe();
+    core_a.calls.hang_up(aid, &sid).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(CoreEvent::CallUpdated(info)) = ev_b2.recv().await
+                && info.sid == sid
+                && info.state == CallState::Ended
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("Bob's call should end when Alice hangs up");
+
+    // 4) Carbon-wrapped JMI <accept> stops an incoming ringing call on Bob's device
+    let mut ev_b3 = core_b.subscribe();
+    let call_2 = core_a
+        .calls
+        .start_call(aid, "bob@example.com", false)
+        .await
+        .unwrap();
+    let sid2 = call_2.sid.clone();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(CoreEvent::CallUpdated(info)) = ev_b3.recv().await
+                && info.sid == sid2
+                && info.state == CallState::Incoming
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("Bob should receive second incoming call");
+
+    let mut carbon_accept = Element::new("message", NS_CLIENT)
+        .with_attr("from", "bob@example.com")
+        .with_attr("to", "bob@example.com/WardTest");
+    let mut sent = Element::new("sent", "urn:xmpp:carbons:2");
+    let mut fwd = Element::new("forwarded", "urn:xmpp:forward:0");
+    let mut inner = Element::new("message", NS_CLIENT)
+        .with_attr("from", "bob@example.com/OtherPhone")
+        .with_attr("to", "bob@example.com")
+        .with_attr("type", "chat");
+    inner.add_child(Element::new("accept", ward_calls::NS_JMI).with_attr("id", &sid2));
+    fwd.add_child(inner);
+    sent.add_child(fwd);
+    carbon_accept.add_child(sent);
+    server.inject_stanza("bob@example.com", &carbon_accept);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(CoreEvent::CallUpdated(info)) = ev_b3.recv().await
+                && info.sid == sid2
+                && info.state == CallState::Ended
+            {
+                assert_eq!(info.end_reason, Some(ward_calls::CallEndReason::Elsewhere));
+                return;
+            }
+        }
+    })
+    .await
+    .expect("Carbon-wrapped JMI <accept> must end incoming call as Elsewhere");
+
+    let _ = core_a.calls.hang_up(aid, &sid2).await;
+    pump_a.abort();
+    pump_b.abort();
+    core_a.shutdown().await;
+    core_b.shutdown().await;
 }

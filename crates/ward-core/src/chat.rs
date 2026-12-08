@@ -352,7 +352,8 @@ impl ChatService {
             }
         }
 
-        if let Some(jmi_el) = find_jmi_element(el) {
+        let (inner_el, _) = stanzas::unwrap_message(el);
+        if let Some(jmi_el) = find_jmi_element(inner_el) {
             let own = bare_jid(&session.jid());
             let (outgoing, archived) = match pm.wrapper.as_ref().map(|w| w.kind) {
                 Some(WrapperKind::CarbonSent) => (true, false),

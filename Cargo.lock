@@ -4006,7 +4006,7 @@ dependencies = [
 
 [[package]]
 name = "ward-bridge"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "base64",
  "chrono",
@@ -4031,7 +4031,7 @@ dependencies = [
 
 [[package]]
 name = "ward-calls"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "base64",
  "hex",
@@ -4049,7 +4049,7 @@ dependencies = [
 
 [[package]]
 name = "ward-core"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -4086,7 +4086,7 @@ dependencies = [
 
 [[package]]
 name = "ward-gtk"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4116,7 +4116,7 @@ dependencies = [
 
 [[package]]
 name = "ward-markup"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "pulldown-cmark",
  "regex",
@@ -4125,7 +4125,7 @@ dependencies = [
 
 [[package]]
 name = "ward-omemo"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -4150,7 +4150,7 @@ dependencies = [
 
 [[package]]
 name = "ward-storage"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -4172,7 +4172,7 @@ dependencies = [
 
 [[package]]
 name = "ward-xmpp"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "base64",
  "chrono",

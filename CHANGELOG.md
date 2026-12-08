@@ -2,6 +2,18 @@
 
 All notable changes to **Ward-Rust** (`https://github.com/smiley-mcsmiles/Ward-Rust`) are documented in this file.
 
+## v1.1.5 (2026-12-08)
+
+- **Voice & Video Calls (Jingle / WebRTC / TURN / Linux Audio)**:
+  - Fixed calls hanging in `Connecting` until timeout by wiring `MediaSession` event pumping in `ward-core` so ICE+DTLS completion transitions calls to `Active`, trickles `transport-info` ICE candidates, and reports errors cleanly.
+  - Fixed TURN relay packet transmission when `calls.relay_only` is disabled (`MediaDriver` now routes relay-sourced traffic through `TurnRelayClient`), plus proactive TURN permission & allocation refresh and 438 stale-nonce retries.
+  - Added live Linux audio capture, Opus encoding/decoding, and playback via runtime-loaded `libopus.so.0` + `libpulse-simple.so.0` (with PipeWire/PulseAudio CLI fallback and graceful headless degradation), honoring mute and mic/speaker gains.
+  - Advertised all Jingle/JMI capabilities (`urn:xmpp:jingle:1`, `urn:xmpp:jingle-message:0`, ICE-UDP, DTLS, RTP audio/video) in XEP-0030 `disco#info` and XEP-0115 caps.
+  - Fixed Carbon/MAM-wrapped JMI routing, callee `LocalCandidate` mid preservation, `local_ice` population for trickled candidates, non-blocking Jingle IQ dispatch, and tolerance for remote `srflx`/`relay` candidates missing `raddr`/`rport`.
+- **Ward PQ & Conversation UI**:
+  - Fetch Ward PQ bundles before BTBV checks so fresh installs do not stall with false "decide about the new Ward PQ devices first" or "invalid identity key" errors.
+  - Fixed "jump to original message" highlight on reply links so jumped-to messages un-highlight cleanly after 2.5 seconds.
+
 ## v1.1.4 (2026-12-07)
 
 - **Complete native Rust + GTK 4 / Libadwaita port** (`ward-pq`, `ward-omemo`, `ward-xmpp`, `ward-storage`, `ward-markup`, `ward-calls`, `ward-core`, `ward-bridge`, `ward-gtk`) with zero Python runtime dependencies and full profile compatibility with Python Ward (`~/.config/ward` and `~/.local/share/ward`).

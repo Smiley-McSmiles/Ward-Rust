@@ -1,6 +1,7 @@
 //! Pure-Rust Jingle (XEP-0166 / 0167 / 0353), STUN/TURN (XEP-0215), and
 //! Sans-IO WebRTC media engine (`str0m`) for Ward audio/video calls.
 
+pub mod audio;
 pub mod jingle;
 pub mod media;
 pub mod service;

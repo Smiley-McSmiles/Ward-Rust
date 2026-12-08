@@ -494,7 +494,14 @@ impl AccountSession {
                                 }
                             }
                             StreamEvent::Iq(el) => {
-                                self.handle_incoming_iq(el).await;
+                                if let Some(c) = self.core() {
+                                    let s2 = self.clone();
+                                    c.spawn(async move {
+                                        s2.handle_incoming_iq(el).await;
+                                    });
+                                } else {
+                                    self.handle_incoming_iq(el).await;
+                                }
                             }
                             StreamEvent::Xml { incoming, xml } => {
                                 self.record_xml_str(incoming, xml);

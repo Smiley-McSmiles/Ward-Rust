@@ -16,6 +16,7 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::audio::AudioBridge;
 use crate::stun;
 use crate::turn::TurnRelayClient;
 use crate::{CallError, IceServer, Result};
@@ -181,7 +182,7 @@ enum MediaCommand {
         kind: MediaTrackKind,
         timestamp_us: u64,
         data: Vec<u8>,
-        reply: oneshot::Sender<Result<()>>,
+        reply: Option<oneshot::Sender<Result<()>>>,
     },
     Close {
         reply: oneshot::Sender<()>,
@@ -190,11 +191,11 @@ enum MediaCommand {
 
 struct SharedState {
     state: AtomicU8,
-    muted: AtomicBool,
+    muted: Arc<AtomicBool>,
     camera_enabled: AtomicBool,
     screen_sharing: AtomicBool,
-    mic_gain_bits: AtomicU32,
-    speaker_gain_bits: AtomicU32,
+    mic_gain_bits: Arc<AtomicU32>,
+    speaker_gain_bits: Arc<AtomicU32>,
     received_audio: AtomicU64,
     received_video: AtomicU64,
 }
@@ -206,6 +207,7 @@ pub struct MediaSession {
     cmd_tx: mpsc::Sender<MediaCommand>,
     events_tx: broadcast::Sender<MediaEvent>,
     frame_rx: Mutex<Option<mpsc::Receiver<MediaFrame>>>,
+    audio_bridge: Mutex<Option<AudioBridge>>,
     shared: Arc<SharedState>,
 }
 
@@ -290,11 +292,11 @@ impl MediaSession {
 
         let shared = Arc::new(SharedState {
             state: AtomicU8::new(MediaConnectionState::New as u8),
-            muted: AtomicBool::new(false),
+            muted: Arc::new(AtomicBool::new(false)),
             camera_enabled: AtomicBool::new(config.video),
             screen_sharing: AtomicBool::new(false),
-            mic_gain_bits: AtomicU32::new(config.mic_gain.max(0.0).to_bits()),
-            speaker_gain_bits: AtomicU32::new(config.speaker_gain.max(0.0).to_bits()),
+            mic_gain_bits: Arc::new(AtomicU32::new(config.mic_gain.max(0.0).to_bits())),
+            speaker_gain_bits: Arc::new(AtomicU32::new(config.speaker_gain.max(0.0).to_bits())),
             received_audio: AtomicU64::new(0),
             received_video: AtomicU64::new(0),
         });
@@ -323,6 +325,7 @@ impl MediaSession {
             cmd_tx,
             events_tx,
             frame_rx: Mutex::new(Some(frame_rx)),
+            audio_bridge: Mutex::new(None),
             shared,
         })
     }
@@ -423,12 +426,57 @@ impl MediaSession {
                 kind,
                 timestamp_us,
                 data,
-                reply: tx,
+                reply: Some(tx),
             })
             .await
             .map_err(|_| CallError::Media("media session closed".into()))?;
         rx.await
             .map_err(|_| CallError::Media("media driver dropped".into()))?
+    }
+
+    /// Start live microphone capture + Opus encoding + speaker playback for this call.
+    /// Idempotent and degrades gracefully if no sound server or `libopus.so.0` is available.
+    pub fn start_audio_io(&self, mic_device: &str, speaker_device: &str) {
+        if !self.config.audio {
+            return;
+        }
+        let Ok(mut guard) = self.audio_bridge.lock() else {
+            return;
+        };
+        if guard.is_some() {
+            return;
+        }
+        let Some(frame_rx) = self.take_frame_rx() else {
+            return;
+        };
+        let cmd_tx = self.cmd_tx.clone();
+        let bridge = AudioBridge::start(
+            mic_device.to_string(),
+            speaker_device.to_string(),
+            Arc::clone(&self.shared.muted),
+            Arc::clone(&self.shared.mic_gain_bits),
+            Arc::clone(&self.shared.speaker_gain_bits),
+            frame_rx,
+            move |timestamp_us, data| match cmd_tx.try_send(MediaCommand::SendFrame {
+                kind: MediaTrackKind::Audio,
+                timestamp_us,
+                data,
+                reply: None,
+            }) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            },
+        );
+        *guard = bridge;
+    }
+
+    /// Stop live audio capture/playback if running.
+    pub fn stop_audio_io(&self) {
+        if let Ok(mut guard) = self.audio_bridge.lock()
+            && let Some(mut bridge) = guard.take()
+        {
+            bridge.stop();
+        }
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -493,6 +541,10 @@ impl MediaSession {
 
     /// Gracefully close the media session and terminate the `Rtc` driver loop.
     pub async fn close(&self) {
+        if let Ok(mut guard) = self.audio_bridge.lock() {
+            // Drop signals stop without blocking the async runtime.
+            let _ = guard.take();
+        }
         let (tx, rx) = oneshot::channel();
         if self
             .cmd_tx
@@ -586,6 +638,11 @@ impl MediaDriver {
                     if let Err(e) = self.rtc.handle_input(Input::Timeout(Instant::now())) {
                         tracing::debug!("str0m timeout input error: {e}");
                     }
+                    if let Some(relay) = self.turn_relay.as_mut()
+                        && let Err(e) = relay.maybe_refresh().await
+                    {
+                        tracing::debug!("TURN refresh error: {e}");
+                    }
                 }
             }
         }
@@ -615,11 +672,8 @@ impl MediaDriver {
                 candidate_sdp,
                 reply,
             } => {
-                let trimmed = candidate_sdp
-                    .trim()
-                    .strip_prefix("a=")
-                    .unwrap_or(candidate_sdp.trim());
-                let res = match Candidate::from_sdp_string(trimmed) {
+                let normalized = normalize_candidate_sdp(&candidate_sdp);
+                let res = match Candidate::from_sdp_string(&normalized) {
                     Ok(cand) => {
                         self.rtc.add_remote_candidate(cand);
                         Ok(())
@@ -635,7 +689,9 @@ impl MediaDriver {
                 reply,
             } => {
                 let res = self.do_send_frame(kind, timestamp_us, data);
-                let _ = reply.send(res);
+                if let Some(tx) = reply {
+                    let _ = tx.send(res);
+                }
             }
             MediaCommand::Close { reply } => {
                 self.rtc.disconnect();
@@ -679,8 +735,21 @@ impl MediaDriver {
             .sdp_api()
             .accept_offer(offer)
             .map_err(|e| CallError::Media(format!("accept_offer failed: {e}")))?;
+        let answer_sdp = answer.to_sdp_string();
+        // Learn mid order from the accepted answer immediately so initial LocalCandidate
+        // events carry the real remote mid instead of falling back to "0".
+        if self.mid_order.is_empty() {
+            for line in answer_sdp.lines() {
+                if let Some(mid_str) = line.trim().strip_prefix("a=mid:") {
+                    let mid = Mid::from(mid_str.trim());
+                    if !self.mid_order.contains(&mid) {
+                        self.mid_order.push(mid);
+                    }
+                }
+            }
+        }
         self.emit_initial_candidates();
-        Ok(answer.to_sdp_string())
+        Ok(answer_sdp)
     }
 
     fn do_set_answer(&mut self, answer_sdp: &str) -> Result<()> {
@@ -756,13 +825,14 @@ impl MediaDriver {
             match out {
                 Output::Timeout(t) => return Ok(t),
                 Output::Transmit(t) => {
-                    if self.config.relay_only
-                        && let Some(relay) = self.turn_relay.as_mut() {
-                            if let Err(e) = relay.send_to(t.destination, &t.contents).await {
-                                tracing::debug!("TURN relay send error: {e}");
-                            }
-                            continue;
+                    if let Some(relay) = self.turn_relay.as_mut()
+                        && (self.config.relay_only || t.source == relay.relay_addr())
+                    {
+                        if let Err(e) = relay.send_to(t.destination, &t.contents).await {
+                            tracing::debug!("TURN relay send error: {e}");
                         }
+                        continue;
+                    }
                     if let Err(e) = self.socket.send_to(&t.contents, t.destination).await {
                         tracing::debug!("UDP send_to {} error: {e}", t.destination);
                     }
@@ -846,6 +916,29 @@ impl MediaDriver {
             let _ = self.events_tx.send(MediaEvent::StateChanged(state));
         }
     }
+}
+
+/// Normalize an incoming SDP candidate line so `str0m` accepts candidates from older peers
+/// that omitted `raddr`/`rport` on `srflx`, `relay`, or `prflx` candidates.
+fn normalize_candidate_sdp(raw: &str) -> String {
+    let trimmed = raw.trim().strip_prefix("a=").unwrap_or(raw.trim());
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() >= 8 && parts[6] == "typ" {
+        let kind = parts[7];
+        let needs_raddr = matches!(kind, "srflx" | "relay" | "prflx");
+        let has_raddr = parts[8..].contains(&"raddr");
+        if needs_raddr && !has_raddr {
+            let fallback_ip = if parts[4].contains(':') { "::" } else { "0.0.0.0" };
+            let mut out = parts[..8].join(" ");
+            out.push_str(&format!(" raddr {fallback_ip} rport 0"));
+            if parts.len() > 8 {
+                out.push(' ');
+                out.push_str(&parts[8..].join(" "));
+            }
+            return out;
+        }
+    }
+    trimmed.to_string()
 }
 
 async fn resolve_advertised_local_ip(bound: IpAddr, ice_servers: &[IceServer]) -> IpAddr {
