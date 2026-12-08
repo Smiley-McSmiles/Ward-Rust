@@ -498,9 +498,25 @@ impl PqService {
             .entry(session.account_id)
             .or_default()
             .insert(bare.clone());
-        self.storage(session.account_id)
-            .sync_active_devices(&bare, &devs)
-            .await?;
+        let storage = self.storage(session.account_id);
+        storage.sync_active_devices(&bare, &devs).await?;
+        let own_jid = bare_jid(&session.jid());
+        let own_id = self.own_device_id(session.account_id).unwrap_or(0);
+        for did in devs.keys().copied() {
+            if bare == own_jid && did == own_id {
+                continue;
+            }
+            let missing_fp = storage
+                .get_device(&bare, did)
+                .await
+                .ok()
+                .flatten()
+                .is_none_or(|r| r.fingerprint.is_empty());
+            if missing_fp || force {
+                let _ = self.fetch_bundle(session, &bare, did, force).await;
+            }
+        }
+        let _ = self.review_btbv(session.account_id, &own_jid, &bare).await;
         Ok(devs)
     }
 
@@ -803,6 +819,34 @@ impl PqService {
                     .cloned()
                     .unwrap_or_default(),
             };
+
+            // Fetch bundles for active devices missing a fingerprint/session BEFORE running BTBV.
+            // `review_btbv` skips devices with an empty fingerprint, so skipping `fetch_bundle`
+            // for Undecided devices previously caused a deadlock ("decide about the new Ward PQ
+            // devices first") on every fresh install.
+            let mut fetched_bundles: HashMap<u32, PublicBundle> = HashMap::new();
+            for did in devs.keys().copied() {
+                if jid == &own_jid && did == own_id {
+                    continue;
+                }
+                let dev_row = storage.get_device(jid, did).await.ok().flatten();
+                let is_distrusted = dev_row
+                    .as_ref()
+                    .is_some_and(|r| r.trust == "DISTRUSTED");
+                if is_distrusted {
+                    continue;
+                }
+                let missing_fp = dev_row
+                    .as_ref()
+                    .is_none_or(|r| r.fingerprint.is_empty());
+                let has_sess = storage.load_session(jid, did).await?.is_some();
+                if (missing_fp || !has_sess)
+                    && let Ok(Some(bundle)) = self.fetch_bundle(session, jid, did, true).await
+                {
+                    fetched_bundles.insert(did, bundle);
+                }
+            }
+
             let _ = self.review_btbv(aid, &own_jid, jid).await;
             let mut jid_usable = 0usize;
             let mut jid_undecided = false;
@@ -826,7 +870,7 @@ impl PqService {
                 let bundle = if has_sess {
                     None
                 } else {
-                    self.fetch_bundle(session, jid, did, true).await.ok().flatten()
+                    fetched_bundles.remove(&did)
                 };
                 if has_sess || bundle.is_some() {
                     jid_usable += 1;

@@ -4134,34 +4134,8 @@ impl RowHost for ConvInner {
                 .map(|m| m.row.id)
         };
         if let Some(target_id) = found {
-            self.highlight_id.set(target_id);
-            if let Some(r) = self.rows_by_msg_id.borrow().get(&target_id).cloned() {
-                r.update_highlight();
-            }
-            if let Some(idx) = self
-                .all_messages
-                .borrow()
-                .iter()
-                .position(|m| m.row.id == target_id)
-            {
-                self.stick.set(false);
-                let cur_off = self.view_offset.get();
-                let cur_end = cur_off + self.view_store.n_items() as usize;
-                if idx < cur_off || idx >= cur_end {
-                    let cap = self.window_size();
-                    let msgs = self.all_messages.borrow();
-                    let n = msgs.len();
-                    let start = idx.saturating_sub(cap / 2).min(n.saturating_sub(cap));
-                    let end = (start + cap).min(n);
-                    self.view_offset.set(start);
-                    let objs: Vec<MessageObject> =
-                        msgs[start..end].iter().cloned().map(MessageObject::new).collect();
-                    drop(msgs);
-                    self.view_store.splice(0, self.view_store.n_items(), &objs);
-                }
-                let rel = idx.saturating_sub(self.view_offset.get()) as u32;
-                self.list_view
-                    .scroll_to(rel, gtk::ListScrollFlags::FOCUS, None);
+            if let Some(i) = self.self_weak.borrow().upgrade() {
+                i.highlight_msg(target_id);
             }
         } else {
             self.ctx.toast("The original message is not available");
