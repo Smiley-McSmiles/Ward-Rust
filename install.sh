@@ -493,6 +493,11 @@ build_or_find_binary() {
         info "Using built binary: $BINARY"
         return 0
     fi
+    if [ "$REBUILD" -eq 0 ] && [ -x "$SRC/ward" ]; then
+        BINARY="$SRC/ward"
+        info "Using pre-built binary: $BINARY"
+        return 0
+    fi
 
     if [ "$NO_DEPS" -eq 0 ]; then
         check_system_build_deps
@@ -678,13 +683,16 @@ if [ -z "$D" ]; then
 
     # Warn if another ward binary or higher-priority .desktop file (e.g. an older Python Ward)
     # shadows the newly installed Ward-Rust binary.
+    installed_real=$(readlink -f "$BINDIR/ward" 2>/dev/null || printf '%s' "$BINDIR/ward")
     resolved_ward=$(command -v ward 2>/dev/null || true)
-    if [ -n "$resolved_ward" ] && [ "$resolved_ward" != "$BINDIR/ward" ]; then
+    resolved_real=$(readlink -f "$resolved_ward" 2>/dev/null || printf '%s' "$resolved_ward")
+    if [ -n "$resolved_ward" ] && [ "$resolved_real" != "$installed_real" ]; then
         warn "Another 'ward' binary comes first in PATH: $resolved_ward (installed: $BINDIR/ward)"
         warn "Remove the older installation so 'ward' launches $BINDIR/ward"
     fi
     for other_bin in /usr/bin/ward /usr/local/bin/ward "$(target_user_home)/.local/bin/ward"; do
-        if [ "$other_bin" != "$BINDIR/ward" ] && [ -x "$other_bin" ]; then
+        other_real=$(readlink -f "$other_bin" 2>/dev/null || printf '%s' "$other_bin")
+        if [ "$other_real" != "$installed_real" ] && [ -x "$other_bin" ]; then
             warn "Another 'ward' installation exists at $other_bin; uninstall it to avoid launching an older version"
         fi
     done

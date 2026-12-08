@@ -143,6 +143,32 @@ build_tar() {
     log "  -> dist/$SRCNAME.tar.gz"
 }
 
+build_bin_tar() {
+    build_host_bin
+    local arch bin_name stage_dir
+    arch=$(uname -m)
+    bin_name="${NAME}-${VERSION}-linux-${arch}"
+    log "pre-built binary tarball ($bin_name.tar.gz)"
+    mkdir -p "$DIST" "$BUILD/bin-tar"
+    stage_dir="$BUILD/bin-tar/$bin_name"
+    rm -rf "$stage_dir"
+    mkdir -p "$stage_dir/packaging"
+
+    install -m 0755 "$BIN" "$stage_dir/ward"
+    have strip && strip --strip-unneeded "$stage_dir/ward" 2>/dev/null || true
+    install -m 0755 "$ROOT/install.sh" "$stage_dir/install.sh"
+    cp -a "$ROOT/data" "$stage_dir/data"
+    [ -d "$ROOT/po" ] && cp -a "$ROOT/po" "$stage_dir/po"
+    [ -f "$ROOT/packaging/msgfmt.py" ] && install -m 0644 "$ROOT/packaging/msgfmt.py" "$stage_dir/packaging/msgfmt.py"
+    for f in LICENSE THIRD_PARTY_NOTICES.md README.md CHANGELOG.md; do
+        [ -f "$ROOT/$f" ] && install -m 0644 "$ROOT/$f" "$stage_dir/$f"
+    done
+    [ -d "$ROOT/LICENSES" ] && cp -a "$ROOT/LICENSES" "$stage_dir/LICENSES"
+
+    tar -C "$BUILD/bin-tar" -czf "$DIST/$bin_name.tar.gz" "$bin_name"
+    log "  -> dist/$bin_name.tar.gz   (unpack and run: sudo ./install.sh — no Rust/Cargo needed)"
+}
+
 # ---------------------------------------------------------------------------------------------- Debian / Ubuntu
 deb_arch() {
     case "$(uname -m)" in
@@ -771,6 +797,7 @@ Usage: ./package.sh [options]
 
   --all         every package this machine can build, and all recipes (the default)
   --tar         portable source tarball - unpack and run: sudo ./install.sh
+  --bin-tar     pre-built binary tarball - unpack and run: sudo ./install.sh (no Rust/Cargo needed)
   --deb         Debian, Ubuntu, Mint, Pop!_OS (.deb) - needs only python3
   --rpm         Fedora, RHEL, openSUSE (.rpm) - needs rpmbuild (or use --container)
   --arch        Arch, Manjaro, EndeavourOS (.pkg.tar.xz) and PKGBUILD - needs only python3
@@ -794,7 +821,8 @@ HELP
 
 release_files() {
     local f
-    for f in "$DIST/$SRCNAME.tar.gz" "$DIST/${NAME}_${DEBVER}_"*.deb "$DIST/$NAME-$DEBVER"-1.*.rpm \
+    for f in "$DIST/$SRCNAME.tar.gz" "$DIST/$NAME-$VERSION-linux-"*.tar.gz \
+             "$DIST/${NAME}_${DEBVER}_"*.deb "$DIST/$NAME-$DEBVER"-1.*.rpm \
              "$DIST/$NAME-$PLAINVER"-1-*.pkg.tar.* "$DIST/$NAME-${PLAINVER}"_1.*.xbps "$DIST/$NAME-$PLAINVER.pkg" \
              "$DIST/$NAME-$VERSION.flatpak" "$DIST/$NAME-$VERSION"-*.AppImage; do
         case "$f" in
@@ -869,7 +897,7 @@ if [ "${targets[0]}" = all ]; then
     build_host_bin
     build_tar || { warn "tarball failed"; failed+=(tar); }
     export PKG_TAR_DONE=1 PKG_BIN_DONE=1 PKG_CHILD=1
-    for t in deb rpm arch void alpine gentoo freebsd openbsd netbsd flatpak appimage recipes; do
+    for t in bin-tar deb rpm arch void alpine gentoo freebsd openbsd netbsd flatpak appimage recipes; do
         set +e
         bash "$ROOT/package.sh" "$t"
         rc=$?
@@ -893,6 +921,7 @@ fi
 for t in "${targets[@]}"; do
     case "$t" in
         tar) build_tar ;;
+        bin-tar) build_bin_tar ;;
         deb) build_deb ;;
         rpm) build_rpm ;;
         arch) build_arch ;;
