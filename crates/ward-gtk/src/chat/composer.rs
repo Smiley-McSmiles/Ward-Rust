@@ -1320,7 +1320,8 @@ impl Composer {
 
         let mut text = self.normalize_outgoing_text(&raw_text);
 
-        if let Some(msg) = self.editing.borrow_mut().take() {
+        let editing = self.editing.borrow_mut().take();
+        if let Some(msg) = editing {
             self.cancel(false);
             self.clear();
             let ctx = Arc::clone(&self.ctx);
@@ -1370,7 +1371,8 @@ impl Composer {
         if self.chat.borrow().is_none() || self.text().trim().is_empty() {
             return;
         }
-        if let Some(old) = self.send_menu_popover.borrow_mut().take() {
+        let old_pop = self.send_menu_popover.borrow_mut().take();
+        if let Some(old) = old_pop {
             if old.is_visible() {
                 old.popdown();
             }

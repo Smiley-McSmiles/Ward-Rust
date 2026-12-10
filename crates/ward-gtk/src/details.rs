@@ -523,6 +523,7 @@ fn show_contact_details(ctx: Arc<AppContext>, chat: ChatRuntime) {
         .title("Clear history…")
         .activatable(true)
         .build();
+    clear_row.add_css_class("error");
     let b_clr = base.clone();
     clear_row.connect_activated(move |_| {
         let b2 = b_clr.clone();
@@ -766,12 +767,19 @@ fn show_group_details(ctx: Arc<AppContext>, chat: ChatRuntime) {
     about_row.add_css_class("property");
     info.add(&about_row);
 
+    let capitalize = |s: &str| -> String {
+        let mut chars = s.chars();
+        match chars.next() {
+            Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        }
+    };
     let mut roles = Vec::new();
     if !chat.our_affiliation.is_empty() && chat.our_affiliation != "none" {
-        roles.push(chat.our_affiliation.clone());
+        roles.push(capitalize(&chat.our_affiliation));
     }
     if !chat.our_role.is_empty() {
-        roles.push(chat.our_role.clone());
+        roles.push(capitalize(&chat.our_role));
     }
     if !roles.is_empty() {
         let you_row = adw::ActionRow::builder()
@@ -883,6 +891,7 @@ fn show_group_details(ctx: Arc<AppContext>, chat: ChatRuntime) {
                 .subtitle("Name, description, who can join, history")
                 .activatable(true)
                 .build();
+            conf.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
             let ctx_rc = Arc::clone(&ctx);
             let rj_rc = room_jid.clone();
             let tw_rc = base.toasts.downgrade();
@@ -898,8 +907,10 @@ fn show_group_details(ctx: Arc<AppContext>, chat: ChatRuntime) {
         }
         let members = adw::ActionRow::builder()
             .title("Members and bans…")
+            .subtitle("Manage owners, admins, members, and banned users")
             .activatable(true)
             .build();
+        members.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
         let ctx_af = Arc::clone(&ctx);
         let rj_af = room_jid.clone();
         let tw_af = base.toasts.downgrade();
@@ -1135,11 +1146,13 @@ fn show_affiliations_dialog(
     let rows: Rc<RefCell<Vec<(adw::PreferencesGroup, gtk::Widget)>>> =
         Rc::new(RefCell::new(Vec::new()));
 
+    let refresh_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let refresh: Rc<dyn Fn()> = {
         let b = base.clone();
         let gm = groups_map.clone();
         let rows_rc = Rc::clone(&rows);
         let rj = room_jid.to_string();
+        let rs = Rc::clone(&refresh_slot);
         Rc::new(move || {
             let core = Arc::clone(&b.ctx.core);
             let rj_c = rj.clone();
@@ -1147,6 +1160,7 @@ fn show_affiliations_dialog(
             let b2 = b.clone();
             let gm2 = gm.clone();
             let rr = Rc::clone(&rows_rc);
+            let rs2 = Rc::clone(&rs);
             b.ctx.spawn_bg(
                 async move {
                     let sess = core
@@ -1181,11 +1195,13 @@ fn show_affiliations_dialog(
                                 let b3 = b2.clone();
                                 let rj3 = rj_res.clone();
                                 let j_rm = m.jid.clone();
+                                let rs3 = Rc::clone(&rs2);
                                 rm.connect_clicked(move |_| {
                                     let core = Arc::clone(&b3.ctx.core);
                                     let rj4 = rj3.clone();
                                     let j4 = j_rm.clone();
                                     let b4 = b3.clone();
+                                    let rs4 = Rc::clone(&rs3);
                                     b3.ctx.spawn_bg_res(
                                         async move {
                                             let sess = core
@@ -1201,7 +1217,12 @@ fn show_affiliations_dialog(
                                                 .set_affiliation(&sess, &rj4, &j4, "none", "")
                                                 .await
                                         },
-                                        move |_| b4.toast("Removed (refresh to update)"),
+                                        move |_| {
+                                            b4.toast("Removed");
+                                            if let Some(rf) = rs4.borrow().as_ref() {
+                                                rf();
+                                            }
+                                        },
                                     );
                                 });
                                 row.add_suffix(&rm);
@@ -1215,6 +1236,7 @@ fn show_affiliations_dialog(
             );
         })
     };
+    *refresh_slot.borrow_mut() = Some(Rc::clone(&refresh));
 
     refresh();
     let ref_c = Rc::clone(&refresh);

@@ -15,6 +15,7 @@ pub enum SpecType {
     Choice,
     Int,
     Str,
+    Password,
     List,
     Font,
     TimeRange,
@@ -166,7 +167,6 @@ pub const PAGES: &[PageMeta] = &[
     PageMeta { id: "notifications", title: "Notifications", icon: "preferences-system-notifications-symbolic" },
     PageMeta { id: "accounts", title: "Accounts", icon: "system-users-symbolic" },
     PageMeta { id: "encryption", title: "Encryption", icon: "channel-secure-symbolic" },
-    PageMeta { id: "storage", title: "Storage", icon: "drive-harddisk-symbolic" },
     PageMeta { id: "advanced", title: "Advanced", icon: "applications-engineering-symbolic" },
 ];
 
@@ -271,7 +271,7 @@ pub static SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             .page("appearance")
             .group("Colours"),
         Spec::new("appearance.code_scheme", SpecType::Str, json!("auto"))
-            .title("Code block colour scheme")
+            .title("Code block colour scheme (default: auto)")
             .subtitle("“auto” uses a matching light and dark pair")
             .page("appearance")
             .group("Colours")
@@ -379,13 +379,13 @@ pub static SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             .page("chats")
             .group("Writing"),
         Spec::new("chats.spell_languages", SpecType::List, json!([]))
-            .title("Spell check languages")
+            .title("Spell check languages (e.g. en_US, de_DE)")
             .subtitle("Empty means the system language")
             .page("chats")
             .group("Writing")
             .advanced(),
         Spec::new("chats.quick_reactions", SpecType::List, json!(DEFAULT_REACTIONS))
-            .title("Quick reactions")
+            .title("Quick reactions (space-separated emoji)")
             .subtitle("The six emoji in the reaction bar")
             .page("chats")
             .group("Messages"),
@@ -440,6 +440,21 @@ pub static SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             .page("chats")
             .group("Groups")
             .str_choices(&[("summary", "Summary"), ("all", "Every line"), ("hidden", "Hidden")]),
+        Spec::new("chats.auto_download_mb", SpecType::Choice, json!(5))
+            .title("Auto-download attachments")
+            .subtitle("Download images, voice messages, and files from contacts automatically up to this size")
+            .page("chats")
+            .group("Media")
+            .int_choices(&[
+                (0, "Never"),
+                (1, "1 MB"),
+                (2, "2 MB"),
+                (5, "5 MB"),
+                (10, "10 MB"),
+                (25, "25 MB"),
+                (50, "50 MB"),
+                (100, "100 MB"),
+            ]),
         Spec::new("chats.voice_quality", SpecType::Choice, json!("standard"))
             .title("Voice message quality")
             .page("chats")
@@ -486,24 +501,28 @@ pub static SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             .page("calls")
             .group("Network"),
         Spec::new("calls.stun", SpecType::Str, json!(""))
-            .title("STUN servers")
+            .title("STUN servers (e.g. stun:stun.example.org:3478)")
             .subtitle("Space-separated stun:host:port addresses; the server can provide these too.")
             .page("calls")
-            .group("Network"),
+            .group("Network")
+            .advanced(),
         Spec::new("calls.turn", SpecType::Str, json!(""))
-            .title("TURN servers")
+            .title("TURN servers (e.g. turn:turn.example.org:3478)")
             .subtitle("Space-separated turn:host:port addresses; add ?transport=tcp for TCP")
             .page("calls")
-            .group("Network"),
+            .group("Network")
+            .advanced(),
         Spec::new("calls.turn_user", SpecType::Str, json!(""))
             .title("TURN username")
             .page("calls")
-            .group("Network"),
-        Spec::new("calls.turn_password", SpecType::Str, json!(""))
+            .group("Network")
+            .advanced(),
+        Spec::new("calls.turn_password", SpecType::Password, json!(""))
             .title("TURN password")
             .page("calls")
-            .group("Network"),
-        Spec::new("calls.turn_secret", SpecType::Str, json!(""))
+            .group("Network")
+            .advanced(),
+        Spec::new("calls.turn_secret", SpecType::Password, json!(""))
             .title("TURN shared secret")
             .subtitle("For time-limited credentials, as used by coturn and eturnal")
             .page("calls")
@@ -556,12 +575,12 @@ pub static SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             .str_choices(&[("all", "All messages"), ("mentions", "Mentions and replies"), ("none", "None")]),
         Spec::new("notify.highlight_words", SpecType::List, json!([]))
             .title("Highlight words")
-            .subtitle("Your nickname always counts; one word per line")
+            .subtitle("Notify in group chats when these words appear (your nickname always counts)")
             .page("notifications")
             .group("Notifications"),
         Spec::new("notify.quiet_hours", SpecType::TimeRange, json!(""))
             .title("Quiet hours")
-            .subtitle("No sounds or pop-ups in this daily range")
+            .subtitle("Silence sounds and pop-ups during a daily window (e.g. 22:00–07:00)")
             .page("notifications")
             .group("Notifications"),
         Spec::new("notify.badge", SpecType::Bool, json!(true))
@@ -572,6 +591,14 @@ pub static SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             .title("Sounds")
             .page("notifications")
             .group("Sounds"),
+        Spec::new("notify.sound_cooldown", SpecType::Int, json!(2))
+            .title("Minimum time between sounds")
+            .subtitle("Wait before playing another message sound (0 for no limit)")
+            .page("notifications")
+            .group("Sounds")
+            .range(0, 60)
+            .step(1)
+            .unit("seconds"),
         Spec::new("notify.sound_message", SpecType::Sound, json!("message-new-instant"))
             .title("New message")
             .page("notifications")
@@ -646,13 +673,13 @@ pub static SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             .page("encryption")
             .group("OpenPGP"),
         Spec::new("pgp.gpg_binary", SpecType::Str, json!(""))
-            .title("gpg program")
+            .title("gpg program (empty = auto)")
             .subtitle("Empty finds gpg automatically")
             .page("encryption")
             .group("OpenPGP")
             .advanced(),
         Spec::new("pgp.gnupg_home", SpecType::Str, json!(""))
-            .title("GnuPG folder")
+            .title("GnuPG folder (empty = ~/.gnupg)")
             .subtitle("Empty uses ~/.gnupg")
             .page("encryption")
             .group("OpenPGP")
@@ -672,17 +699,17 @@ pub static SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             .page("encryption")
             .group("Privacy"),
 
-        // -------------------------------------------------------------- Storage
+        // -------------------------------------------------------------- Storage (consolidated under General)
         Spec::new("storage.cache_limit", SpecType::Choice, json!(1000 * MB))
             .title("Cache size limit")
             .subtitle("Downloaded files, thumbnails, avatars and previews")
-            .page("storage")
-            .group("Cache")
+            .page("general")
+            .group("Storage")
             .int_choices(&[(250 * MB, "250 MB"), (1000 * MB, "1 GB"), (5000 * MB, "5 GB"), (0, "Unlimited")]),
         Spec::new("storage.delete_files_after", SpecType::Choice, json!(0))
             .title("Delete downloaded files after")
-            .page("storage")
-            .group("Cache")
+            .page("general")
+            .group("Storage")
             .int_choices(&[(30, "30 days"), (90, "90 days"), (365, "365 days"), (0, "Never")]),
 
         // -------------------------------------------------------------- Advanced
@@ -768,7 +795,7 @@ pub static ACCOUNT_SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             .title("Connect on startup")
             .group("Connection"),
         Spec::new("host", SpecType::Str, json!(""))
-            .title("Server address")
+            .title("Server address (empty = auto)")
             .subtitle("Empty looks the server up automatically")
             .group("Connection")
             .advanced(),
@@ -784,7 +811,7 @@ pub static ACCOUNT_SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             .advanced()
             .str_choices(&[("auto", "Automatic"), ("starttls", "STARTTLS"), ("direct", "Direct TLS")]),
         Spec::new("resource", SpecType::Str, json!(""))
-            .title("Resource")
+            .title("Resource (device name on server)")
             .subtitle("The name of this device on the server")
             .group("Connection")
             .advanced(),
@@ -865,9 +892,9 @@ pub static ACCOUNT_SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             .title("Image upload quality")
             .group("Files")
             .str_choices(&[("original", "Original"), ("balanced", "Balanced"), ("small", "Small")]),
-        Spec::new("autodownload_mb", SpecType::Int, json!(1))
+        Spec::new("autodownload_mb", SpecType::Int, json!(5))
             .title("Download automatically up to")
-            .subtitle("Images, voice messages and files from contacts")
+            .subtitle("Per-account override for contacts; follows Preferences → Chats by default (0 to disable)")
             .group("Files")
             .range(0, 1000)
             .unit("MB"),
@@ -1023,7 +1050,7 @@ pub fn coerce(spec: &Spec, value: &Value) -> Result<Value> {
             }
         }
         SpecType::Json => Ok(value.clone()),
-        SpecType::Str | SpecType::Font | SpecType::Sound | SpecType::Device => {
+        SpecType::Str | SpecType::Password | SpecType::Font | SpecType::Sound | SpecType::Device => {
             let s = match value {
                 Value::Null => String::new(),
                 Value::String(s) => s.clone(),

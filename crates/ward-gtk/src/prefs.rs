@@ -2,12 +2,14 @@
 //! Repair Ward PQ, Encryption Diagnostics (`adw::Dialog` with Copy Report & Re-run),
 //! and per-account sub-pages (connection, security, OpenPGP keys, storage).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gtk4 as gtk;
-use gtk::{gdk, gio, pango};
+use gtk::{gdk, gio, glib, pango};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use serde_json::{Value, json};
@@ -27,6 +29,8 @@ use crate::widgets;
 pub fn show_preferences(ctx: Arc<AppContext>, initial_page: &str) {
     let dialog = adw::PreferencesDialog::builder()
         .search_enabled(true)
+        .content_width(760)
+        .content_height(660)
         .build();
 
     let toast_err = {
@@ -47,24 +51,39 @@ pub fn show_preferences(ctx: Arc<AppContext>, initial_page: &str) {
             .iter()
             .filter(|s| s.page == Some(page_meta.id))
             .collect();
-        let groups = build_groups(&page, &specs, |k| {
-            ctx.core.settings.get(k).unwrap_or(Value::Null)
-        }, {
-            let ctx_s = Arc::clone(&ctx);
-            let te = toast_err.clone();
-            move |k, val| {
-                if let Err(e) = ctx_s.core.settings.set(k, val) {
-                    te(&e.to_string());
+        let (groups, rows) = build_groups(
+            &page,
+            &specs,
+            |k| ctx.core.settings.get(k).unwrap_or(Value::Null),
+            {
+                let ctx_s = Arc::clone(&ctx);
+                let te = toast_err.clone();
+                move |k, val| {
+                    if let Err(e) = ctx_s.core.settings.set(k, val) {
+                        te(&e.to_string());
+                    } else if matches!(k, "calls.mic_gain" | "calls.speaker_gain") {
+                        let core = Arc::clone(&ctx_s.core);
+                        ctx_s.spawn_detached(async move { core.calls.update_gains().await });
+                    }
                 }
-            }
-        }, &ctx);
+            },
+            &ctx,
+        );
 
         match page_meta.id {
+            "general" => populate_general_storage(&ctx, &dialog, &page, &groups),
+            "chats" => wire_chats_sensitivity(&rows),
+            "notifications" => wire_notifications_sensitivity(&groups, &rows),
+            "calls" => {
+                populate_calls_page(&ctx, &dialog, &groups);
+                wire_calls_sensitivity(&groups, &rows);
+            }
             "accounts" => populate_accounts_page(&ctx, &dialog, &page),
-            "encryption" => populate_encryption_page(&ctx, &dialog, &page, &groups),
-            "storage" => populate_storage_page(&ctx, &dialog, &page),
+            "encryption" => {
+                populate_encryption_page(&ctx, &dialog, &page, &groups);
+                wire_pgp_sensitivity(&rows);
+            }
             "advanced" => populate_advanced_page(&ctx, &dialog, &page),
-            "calls" => populate_calls_page(&ctx, &dialog, &groups),
             _ => {}
         }
 
@@ -72,9 +91,84 @@ pub fn show_preferences(ctx: Arc<AppContext>, initial_page: &str) {
     }
 
     if !initial_page.is_empty() {
-        dialog.set_visible_page_name(initial_page);
+        let target = if initial_page == "storage" {
+            "general"
+        } else {
+            initial_page
+        };
+        dialog.set_visible_page_name(target);
     }
     dialog.present(ctx.window().as_ref());
+}
+
+fn wire_switch_targets(switch_widget: Option<&gtk::Widget>, targets: Vec<gtk::Widget>) {
+    let Some(sw) = switch_widget.and_then(|w| w.downcast_ref::<adw::SwitchRow>()) else {
+        return;
+    };
+    let apply = move |active: bool| {
+        for t in &targets {
+            t.set_sensitive(active);
+        }
+    };
+    apply(sw.is_active());
+    sw.connect_active_notify(move |r| apply(r.is_active()));
+}
+
+fn wire_chats_sensitivity(rows: &BTreeMap<String, gtk::Widget>) {
+    if let Some(langs) = rows.get("chats.spell_languages").cloned() {
+        wire_switch_targets(rows.get("chats.spellcheck"), vec![langs]);
+    }
+}
+
+fn wire_notifications_sensitivity(
+    groups: &BTreeMap<String, adw::PreferencesGroup>,
+    rows: &BTreeMap<String, gtk::Widget>,
+) {
+    let mut master_targets: Vec<gtk::Widget> = [
+        "notify.content",
+        "notify.hide_encrypted",
+        "notify.groups",
+        "notify.highlight_words",
+        "notify.quiet_hours",
+        "notify.badge",
+    ]
+    .iter()
+    .filter_map(|k| rows.get(*k).cloned())
+    .collect();
+    if let Some(sounds_grp) = groups.get("Sounds") {
+        master_targets.push(sounds_grp.clone().upcast());
+    }
+    wire_switch_targets(rows.get("notify.enabled"), master_targets);
+
+    let sound_targets: Vec<gtk::Widget> = [
+        "notify.sound_cooldown",
+        "notify.sound_message",
+        "notify.sound_mention",
+        "notify.sound_request",
+    ]
+    .iter()
+    .filter_map(|k| rows.get(*k).cloned())
+    .collect();
+    wire_switch_targets(rows.get("notify.sounds"), sound_targets);
+}
+
+fn wire_calls_sensitivity(
+    groups: &BTreeMap<String, adw::PreferencesGroup>,
+    rows: &BTreeMap<String, gtk::Widget>,
+) {
+    let targets: Vec<gtk::Widget> = ["Audio", "Network", "Sounds"]
+        .iter()
+        .filter_map(|g| groups.get(*g).map(|grp| grp.clone().upcast()))
+        .collect();
+    wire_switch_targets(rows.get("calls.enabled"), targets);
+}
+
+fn wire_pgp_sensitivity(rows: &BTreeMap<String, gtk::Widget>) {
+    let targets: Vec<gtk::Widget> = ["pgp.use_gpgman", "pgp.gpg_binary", "pgp.gnupg_home"]
+        .iter()
+        .filter_map(|k| rows.get(*k).cloned())
+        .collect();
+    wire_switch_targets(rows.get("pgp.enabled"), targets);
 }
 
 fn build_groups(
@@ -83,7 +177,10 @@ fn build_groups(
     get: impl Fn(&str) -> Value,
     set: impl Fn(&str, Value) + Clone + 'static,
     ctx: &Arc<AppContext>,
-) -> BTreeMap<String, adw::PreferencesGroup> {
+) -> (
+    BTreeMap<String, adw::PreferencesGroup>,
+    BTreeMap<String, gtk::Widget>,
+) {
     let mut ordered: Vec<(&'static str, Vec<&'static Spec>)> = Vec::new();
     for &spec in specs {
         if let Some((_, list)) = ordered.iter_mut().find(|(g, _)| *g == spec.group) {
@@ -94,6 +191,7 @@ fn build_groups(
     }
 
     let mut out = BTreeMap::new();
+    let mut rows = BTreeMap::new();
     for (gname, items) in ordered {
         let g = adw::PreferencesGroup::new();
         if !gname.is_empty() {
@@ -110,9 +208,23 @@ fn build_groups(
             let Some(row) = build_spec_row(spec, &val, ctx, move |nv| set_c(key, nv)) else {
                 continue;
             };
+            rows.insert(spec.key.to_string(), row.clone());
             if spec.advanced {
                 let exp = advanced.get_or_insert_with(|| {
-                    adw::ExpanderRow::builder().title("Advanced").build()
+                    let (title, subtitle) = if gname == "Network" {
+                        (
+                            "Manual STUN/TURN & relay",
+                            "Custom relay servers, credentials, and force-relay options",
+                        )
+                    } else {
+                        ("Advanced", "")
+                    };
+                    let b = adw::ExpanderRow::builder().title(title);
+                    if !subtitle.is_empty() {
+                        b.subtitle(subtitle).build()
+                    } else {
+                        b.build()
+                    }
                 });
                 exp.add_row(&row);
             } else {
@@ -123,7 +235,7 @@ fn build_groups(
             g.add(&exp);
         }
     }
-    out
+    (out, rows)
 }
 
 fn build_spec_row(
@@ -279,15 +391,34 @@ fn build_spec_row(
             Some(row.upcast())
         }
         SpecType::Sound => Some(build_sound_row(spec, value, ctx, on_change).upcast()),
-        SpecType::Device => {
-            let row = adw::ComboRow::builder()
+        SpecType::Device => Some(build_device_row(spec, value, ctx, on_change).upcast()),
+        SpecType::TimeRange => Some(build_time_range_row(spec, value, on_change).upcast()),
+        SpecType::Password => {
+            let text = value.as_str().unwrap_or("").to_string();
+            let row = adw::PasswordEntryRow::builder()
                 .title(spec.title)
-                .subtitle(spec.subtitle)
+                .text(&text)
+                .show_apply_button(true)
                 .build();
-            row.set_model(Some(&gtk::StringList::new(&["System default"])));
+            if !spec.subtitle.is_empty() {
+                row.set_tooltip_text(Some(spec.subtitle));
+            }
+            row.connect_apply(move |r| {
+                let raw = r.text().trim().to_string();
+                match schema::coerce(spec, &Value::String(raw)) {
+                    Ok(coerced) => {
+                        r.remove_css_class("error");
+                        on_change(coerced);
+                    }
+                    Err(_) => r.add_css_class("error"),
+                }
+            });
             Some(row.upcast())
         }
-        SpecType::Str | SpecType::List | SpecType::TimeRange => {
+        SpecType::List if spec.key == "notify.highlight_words" => {
+            Some(build_word_list_row(spec, value, on_change).upcast())
+        }
+        SpecType::Str | SpecType::List => {
             let text = if spec.ty == SpecType::List {
                 let arr: Vec<String> = value
                     .as_array()
@@ -346,6 +477,372 @@ fn build_spec_row(
         }
         SpecType::Json => None,
     }
+}
+
+fn list_pulse_devices(kind: &str) -> Vec<(String, String)> {
+    let subcmd = if kind == "input" { "sources" } else { "sinks" };
+    let Ok(out) = std::process::Command::new("pactl")
+        .args(["list", subcmd])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut devices = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_desc: Option<String> = None;
+
+    let flush = |name: &mut Option<String>,
+                 desc: &mut Option<String>,
+                 out_vec: &mut Vec<(String, String)>| {
+        if let Some(n) = name.take() {
+            let d = desc.take().unwrap_or_else(|| n.clone());
+            // Skip monitor loopback sources when listing microphones.
+            if kind == "input" && n.ends_with(".monitor") {
+                return;
+            }
+            out_vec.push((n, d));
+        } else {
+            *desc = None;
+        }
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Source #") || trimmed.starts_with("Sink #") {
+            flush(&mut cur_name, &mut cur_desc, &mut devices);
+        } else if let Some(rest) = trimmed.strip_prefix("Name:") {
+            cur_name = Some(rest.trim().to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("Description:") {
+            cur_desc = Some(rest.trim().to_string());
+        }
+    }
+    flush(&mut cur_name, &mut cur_desc, &mut devices);
+    devices
+}
+
+fn build_device_row(
+    spec: &'static Spec,
+    value: &Value,
+    ctx: &Arc<AppContext>,
+    on_change: impl Fn(Value) + 'static,
+) -> adw::ComboRow {
+    let saved = value.as_str().unwrap_or("").to_string();
+    let row = adw::ComboRow::builder()
+        .title(spec.title)
+        .subtitle(spec.subtitle)
+        .build();
+    let initial_keys: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(if saved.is_empty() {
+        vec![String::new()]
+    } else {
+        vec![String::new(), saved.clone()]
+    }));
+    let initial_labels: Vec<String> = if saved.is_empty() {
+        vec!["System default".to_string()]
+    } else {
+        vec!["System default".to_string(), saved.clone()]
+    };
+    let refs: Vec<&str> = initial_labels.iter().map(String::as_str).collect();
+    row.set_model(Some(&gtk::StringList::new(&refs)));
+    row.set_selected(if saved.is_empty() { 0 } else { 1 });
+
+    let updating = Rc::new(std::cell::Cell::new(false));
+    let keys_cb = Rc::clone(&initial_keys);
+    let upd_cb = Rc::clone(&updating);
+    row.connect_selected_notify(move |r| {
+        if upd_cb.get() {
+            return;
+        }
+        let idx = r.selected() as usize;
+        if let Some(k) = keys_cb.borrow().get(idx) {
+            on_change(Value::String(k.clone()));
+        }
+    });
+
+    let kind = spec.device.to_string();
+    let row_w = row.downgrade();
+    let saved_c = saved;
+    let keys_bg = Rc::clone(&initial_keys);
+    let upd_bg = Rc::clone(&updating);
+    ctx.spawn_bg(
+        async move { list_pulse_devices(&kind) },
+        move |devs| {
+            let Some(r) = row_w.upgrade() else {
+                return;
+            };
+            let mut choices: Vec<(String, String)> =
+                vec![(String::new(), "System default".to_string())];
+            choices.extend(devs);
+            if !saved_c.is_empty() && !choices.iter().any(|(k, _)| k == &saved_c) {
+                choices.push((saved_c.clone(), format!("{saved_c} (not connected)")));
+            }
+            let sel = choices
+                .iter()
+                .position(|(k, _)| k == &saved_c)
+                .unwrap_or(0) as u32;
+            let labels: Vec<&str> = choices.iter().map(|(_, l)| l.as_str()).collect();
+            let model = gtk::StringList::new(&labels);
+            let keys: Vec<String> = choices.into_iter().map(|(k, _)| k).collect();
+            upd_bg.set(true);
+            *keys_bg.borrow_mut() = keys;
+            r.set_model(Some(&model));
+            r.set_selected(sel);
+            upd_bg.set(false);
+        },
+    );
+    row
+}
+
+fn make_two_digit_spin(min: f64, max: f64, step: f64, initial: u16) -> gtk::SpinButton {
+    let adj = gtk::Adjustment::new(initial as f64, min, max, step, step * 2.0, 0.0);
+    let spin = gtk::SpinButton::builder()
+        .adjustment(&adj)
+        .digits(0)
+        .numeric(true)
+        .wrap(true)
+        .width_chars(2)
+        .valign(gtk::Align::Center)
+        .build();
+    spin.connect_output(|s| {
+        let v = s.value().round() as i32;
+        s.set_text(&format!("{v:02}"));
+        glib::Propagation::Stop
+    });
+    spin.set_text(&format!("{initial:02}"));
+    spin
+}
+
+fn build_time_range_row(
+    spec: &'static Spec,
+    value: &Value,
+    on_change: impl Fn(Value) + Clone + 'static,
+) -> adw::ExpanderRow {
+    let raw = value.as_str().unwrap_or("").trim();
+    let parsed = schema::parse_time_range(raw);
+    let enabled = parsed.is_some();
+    let (start_mins, end_mins) = parsed.unwrap_or((22 * 60, 7 * 60));
+
+    let format_range = |sh: u16, sm: u16, eh: u16, em: u16| -> String {
+        format!("{sh:02}:{sm:02}-{eh:02}:{em:02}")
+    };
+    let subtitle_for = |on: bool, sh: u16, sm: u16, eh: u16, em: u16| -> String {
+        if on {
+            format!("Active daily from {sh:02}:{sm:02} to {eh:02}:{em:02}")
+        } else {
+            format!("Off — {}", spec.subtitle)
+        }
+    };
+
+    let sh0 = start_mins / 60;
+    let sm0 = start_mins % 60;
+    let eh0 = end_mins / 60;
+    let em0 = end_mins % 60;
+
+    let row = adw::ExpanderRow::builder()
+        .title(spec.title)
+        .subtitle(subtitle_for(enabled, sh0, sm0, eh0, em0))
+        .show_enable_switch(true)
+        .enable_expansion(enabled)
+        .expanded(false)
+        .build();
+
+    let start_h = make_two_digit_spin(0.0, 23.0, 1.0, sh0);
+    let start_m = make_two_digit_spin(0.0, 59.0, 5.0, sm0);
+    let end_h = make_two_digit_spin(0.0, 23.0, 1.0, eh0);
+    let end_m = make_two_digit_spin(0.0, 59.0, 5.0, em0);
+
+    let from_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(4)
+        .valign(gtk::Align::Center)
+        .build();
+    from_box.append(&start_h);
+    from_box.append(&gtk::Label::new(Some(":")));
+    from_box.append(&start_m);
+    let from_row = adw::ActionRow::builder()
+        .title("From")
+        .subtitle("Start time (24-hour, e.g. 22:00)")
+        .build();
+    from_row.add_suffix(&from_box);
+    row.add_row(&from_row);
+
+    let until_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(4)
+        .valign(gtk::Align::Center)
+        .build();
+    until_box.append(&end_h);
+    until_box.append(&gtk::Label::new(Some(":")));
+    until_box.append(&end_m);
+    let until_row = adw::ActionRow::builder()
+        .title("Until")
+        .subtitle("End time (24-hour, e.g. 07:00)")
+        .build();
+    until_row.add_suffix(&until_box);
+    row.add_row(&until_row);
+
+    let emit = {
+        let row = row.clone();
+        let start_h = start_h.clone();
+        let start_m = start_m.clone();
+        let end_h = end_h.clone();
+        let end_m = end_m.clone();
+        let on_change = on_change.clone();
+        Rc::new(move || {
+            let on = row.enables_expansion();
+            let sh = start_h.value().round() as u16;
+            let sm = start_m.value().round() as u16;
+            let eh = end_h.value().round() as u16;
+            let em = end_m.value().round() as u16;
+            row.set_subtitle(&subtitle_for(on, sh, sm, eh, em));
+            if on {
+                on_change(Value::String(format_range(sh, sm, eh, em)));
+            } else {
+                on_change(Value::String(String::new()));
+            }
+        })
+    };
+
+    {
+        let emit = Rc::clone(&emit);
+        row.connect_enable_expansion_notify(move |r| {
+            if r.enables_expansion() {
+                r.set_expanded(true);
+            }
+            emit();
+        });
+    }
+    for spin in [&start_h, &start_m, &end_h, &end_m] {
+        let emit = Rc::clone(&emit);
+        spin.connect_value_changed(move |_| emit());
+    }
+
+    row
+}
+
+fn build_word_list_row(
+    spec: &'static Spec,
+    value: &Value,
+    on_change: impl Fn(Value) + Clone + 'static,
+) -> adw::ExpanderRow {
+    let initial: Vec<String> = value
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let format_subtitle = |items: &[String]| -> String {
+        if items.is_empty() {
+            spec.subtitle.to_string()
+        } else {
+            format!("Active: {} — your nickname always counts", items.join(", "))
+        }
+    };
+
+    let row = adw::ExpanderRow::builder()
+        .title(spec.title)
+        .subtitle(format_subtitle(&initial))
+        .build();
+
+    let add_entry = adw::EntryRow::builder()
+        .title("Add word or phrase (e.g. urgent, deploy)")
+        .show_apply_button(true)
+        .build();
+    row.add_row(&add_entry);
+
+    let words = Rc::new(RefCell::new(initial));
+    let item_rows: Rc<RefCell<Vec<adw::ActionRow>>> = Rc::new(RefCell::new(Vec::new()));
+    let on_change_rc: Rc<dyn Fn(Value)> = Rc::new(on_change);
+
+    let rebuild: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let rebuild_fn: Rc<dyn Fn()> = {
+        let row = row.clone();
+        let words = Rc::clone(&words);
+        let item_rows = Rc::clone(&item_rows);
+        let on_change_rc = Rc::clone(&on_change_rc);
+        let rebuild_weak = Rc::downgrade(&rebuild);
+        Rc::new(move || {
+            for old in item_rows.borrow_mut().drain(..) {
+                row.remove(&old);
+            }
+            let list = words.borrow().clone();
+            row.set_subtitle(&format_subtitle(&list));
+            for word in list {
+                let item_row = adw::ActionRow::builder().title(&word).build();
+                let del_btn = gtk::Button::builder()
+                    .icon_name("window-close-symbolic")
+                    .tooltip_text("Remove")
+                    .valign(gtk::Align::Center)
+                    .css_classes(["flat", "circular"])
+                    .build();
+                let w_del = word.clone();
+                let words_d = Rc::clone(&words);
+                let on_ch_d = Rc::clone(&on_change_rc);
+                let rb_d = rebuild_weak.clone();
+                del_btn.connect_clicked(move |_| {
+                    words_d.borrow_mut().retain(|w| w != &w_del);
+                    let arr: Vec<Value> = words_d
+                        .borrow()
+                        .iter()
+                        .map(|s| Value::String(s.clone()))
+                        .collect();
+                    on_ch_d(Value::Array(arr));
+                    if let Some(rc) = rb_d.upgrade()
+                        && let Some(f) = rc.borrow().as_ref()
+                    {
+                        f();
+                    }
+                });
+                item_row.add_suffix(&del_btn);
+                row.add_row(&item_row);
+                item_rows.borrow_mut().push(item_row);
+            }
+        })
+    };
+    *rebuild.borrow_mut() = Some(Rc::clone(&rebuild_fn));
+    rebuild_fn();
+
+    {
+        let words = Rc::clone(&words);
+        let on_change_rc = Rc::clone(&on_change_rc);
+        let rebuild_fn = Rc::clone(&rebuild_fn);
+        add_entry.connect_apply(move |entry| {
+            let raw = entry.text().trim().to_string();
+            if raw.is_empty() {
+                return;
+            }
+            let mut changed = false;
+            {
+                let mut guard = words.borrow_mut();
+                for part in raw.split(',') {
+                    let w = part.trim();
+                    if !w.is_empty() && !guard.iter().any(|x| x.eq_ignore_ascii_case(w)) {
+                        guard.push(w.to_string());
+                        changed = true;
+                    }
+                }
+            }
+            entry.set_text("");
+            if changed {
+                let arr: Vec<Value> = words
+                    .borrow()
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect();
+                on_change_rc(Value::Array(arr));
+                rebuild_fn();
+            }
+        });
+    }
+
+    row
 }
 
 fn build_sound_row(
@@ -682,19 +1179,30 @@ fn build_account_subpage(
         .filter(|s| s.ty != SpecType::Json && s.key != "pgp_key")
         .collect();
     let acc_c = acc.clone();
+    let ctx_get = Arc::clone(ctx);
     let ctx_s = Arc::clone(ctx);
     let dlg_s = dlg.clone();
-    let groups = build_groups(
+    let proxy_targets: Rc<RefCell<Vec<gtk::Widget>>> = Rc::new(RefCell::new(Vec::new()));
+    let proxy_targets_cb = Rc::clone(&proxy_targets);
+    let (groups, rows) = build_groups(
         &page,
         &specs,
         move |k| {
             if k == "enabled" {
                 Value::Bool(acc_c.row.enabled)
+            } else if k == "autodownload_mb" && acc_c.row.options.get("autodownload_mb").is_none() {
+                json!(ctx_get.core.settings.get_i64("chats.auto_download_mb"))
             } else {
                 acc_c.option(k)
             }
         },
         move |k, val| {
+            if k == "proxy" {
+                let show = matches!(val.as_str(), Some("socks5" | "http"));
+                for w in proxy_targets_cb.borrow().iter() {
+                    w.set_visible(show);
+                }
+            }
             let core = Arc::clone(&ctx_s.core);
             let k_s = k.to_string();
             let k_s2 = k_s.clone();
@@ -733,6 +1241,14 @@ fn build_account_subpage(
         ctx,
     );
 
+    let init_proxy_show = matches!(acc.option("proxy").as_str(), Some("socks5" | "http"));
+    for k in ["proxy_host", "proxy_port", "proxy_user"] {
+        if let Some(w) = rows.get(k) {
+            w.set_visible(init_proxy_show);
+            proxy_targets.borrow_mut().push(w.clone());
+        }
+    }
+
     if let Some(conn_grp) = groups.get("Connection") {
         let rc = adw::ButtonRow::builder()
             .title("Reconnect now")
@@ -752,19 +1268,23 @@ fn build_account_subpage(
         conn_grp.add(&rc);
     }
 
-    let actions = adw::PreferencesGroup::new();
+    let actions = adw::PreferencesGroup::builder().title("Account").build();
     let prof_r = adw::ActionRow::builder()
         .title("Profile…")
+        .subtitle("Avatar, display name, and public details")
         .activatable(true)
         .build();
+    prof_r.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
     let ctx_pr = Arc::clone(ctx);
     prof_r.connect_activated(move |_| show_profile_dialog(Arc::clone(&ctx_pr), aid));
     actions.add(&prof_r);
 
     let dev_r = adw::ActionRow::builder()
         .title("Your devices and keys…")
+        .subtitle("Fingerprints, QR verification, and key backups")
         .activatable(true)
         .build();
+    dev_r.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
     let ctx_dv = Arc::clone(ctx);
     let jid_dv = acc.row.jid.clone();
     let dlg_dv = dlg.clone();
@@ -780,20 +1300,26 @@ fn build_account_subpage(
 
     let adm_r = adw::ActionRow::builder()
         .title("Server administration…")
+        .subtitle("Ad-hoc commands provided by your XMPP server")
         .activatable(true)
         .build();
+    adm_r.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
     let ctx_ad = Arc::clone(ctx);
     let dlg_ad = dlg.clone();
     adm_r.connect_activated(move |_| {
         show_admin_dialog(Arc::clone(&ctx_ad), aid, Some(dlg_ad.upcast_ref::<gtk::Widget>()));
     });
     actions.add(&adm_r);
+    page.add(&actions);
 
+    let danger = adw::PreferencesGroup::new();
     let rm_r = adw::ActionRow::builder()
         .title("Remove account from Ward…")
+        .subtitle("Deletes local history and keys; your account stays on the server")
         .activatable(true)
         .build();
     rm_r.add_css_class("error");
+    rm_r.add_suffix(&gtk::Image::from_icon_name("user-trash-symbolic"));
     let ctx_rm = Arc::clone(ctx);
     let dlg_rm = dlg.clone();
     let jid_rm = acc.row.jid.clone();
@@ -818,8 +1344,8 @@ fn build_account_subpage(
             },
         );
     });
-    actions.add(&rm_r);
-    page.add(&actions);
+    danger.add(&rm_r);
+    page.add(&danger);
 
     adw::NavigationPage::builder()
         .title(&acc.row.jid)
@@ -848,81 +1374,91 @@ fn populate_encryption_page(
     ctx: &Arc<AppContext>,
     dlg: &adw::PreferencesDialog,
     page: &adw::PreferencesPage,
-    groups: &BTreeMap<String, adw::PreferencesGroup>,
+    _groups: &BTreeMap<String, adw::PreferencesGroup>,
 ) {
-    if let Some(enc) = groups.get("Encryption") {
-        let pq_avail = ctx.core.pq.available();
-        let pq_row = adw::ActionRow::builder()
-            .title("Ward PQ (PQXDH + SPQR)")
-            .subtitle(if pq_avail {
-                "Post-quantum backend active"
-            } else {
-                "Rust PQ library unavailable"
-            })
-            .build();
-        pq_row.add_suffix(&gtk::Image::from_icon_name(if pq_avail {
-            "emblem-ok-symbolic"
+    let status_grp = adw::PreferencesGroup::builder()
+        .title("Status & Diagnostics")
+        .build();
+    let pq_avail = ctx.core.pq.available();
+    let pq_row = adw::ActionRow::builder()
+        .title("Ward PQ (PQXDH + SPQR)")
+        .subtitle(if pq_avail {
+            "Post-quantum backend active"
         } else {
-            "dialog-information-symbolic"
-        }));
-        enc.add(&pq_row);
+            "Rust PQ library unavailable"
+        })
+        .build();
+    pq_row.add_suffix(&gtk::Image::from_icon_name(if pq_avail {
+        "emblem-ok-symbolic"
+    } else {
+        "dialog-information-symbolic"
+    }));
+    status_grp.add(&pq_row);
 
-        if pq_avail {
-            let repair_row = adw::ActionRow::builder()
-                .title("Repair Ward PQ")
-                .subtitle("Rotate prekeys, clear broken sessions, and republish bundle (keeps your identity)")
-                .activatable(true)
-                .build();
-            repair_row.add_suffix(&gtk::Image::from_icon_name("view-refresh-symbolic"));
-            let ctx_r = Arc::clone(ctx);
-            let dlg_r = dlg.clone();
-            repair_row.connect_activated(move |_| {
-                let c2 = Arc::clone(&ctx_r);
-                let d2 = dlg_r.clone();
-                pick_account_then(&ctx_r, &dlg_r, move |acc| repair_pq(&c2, &d2, &acc));
-            });
-            enc.add(&repair_row);
-        }
-
-        let diag_row = adw::ActionRow::builder()
-            .title("Encryption Diagnostics")
-            .subtitle("Check live PEP device lists, prekey health, and recent encryption errors")
+    if pq_avail {
+        let repair_row = adw::ActionRow::builder()
+            .title("Repair Ward PQ")
+            .subtitle("Rotate prekeys, clear broken sessions, and republish bundle (keeps your identity)")
             .activatable(true)
             .build();
-        diag_row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-        let ctx_dg = Arc::clone(ctx);
-        let dlg_dg = dlg.clone();
-        diag_row.connect_activated(move |_| {
-            let c2 = Arc::clone(&ctx_dg);
-            let d2 = dlg_dg.clone();
-            pick_account_then(&ctx_dg, &dlg_dg, move |acc| {
-                show_encryption_diagnostics(Arc::clone(&c2), &acc, Some(d2.upcast_ref::<gtk::Widget>()));
-            });
+        repair_row.add_suffix(&gtk::Image::from_icon_name("view-refresh-symbolic"));
+        let ctx_r = Arc::clone(ctx);
+        let dlg_r = dlg.clone();
+        repair_row.connect_activated(move |_| {
+            let c2 = Arc::clone(&ctx_r);
+            let d2 = dlg_r.clone();
+            pick_account_then(&ctx_r, &dlg_r, move |acc| repair_pq(&c2, &d2, &acc));
         });
-        enc.add(&diag_row);
+        status_grp.add(&repair_row);
     }
 
-    let dev_grp = adw::PreferencesGroup::builder().title("Your devices").build();
-    for acc in ctx.core.accounts.list() {
-        let row = adw::ActionRow::builder()
-            .title(widgets::escape(&acc.display_name()))
-            .subtitle("Fingerprints, QR code, trust export")
-            .activatable(true)
-            .build();
-        row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-        let ctx_d = Arc::clone(ctx);
-        let dlg_d = dlg.clone();
-        let aid = acc.row.id;
-        let jid = acc.row.jid.clone();
-        row.connect_activated(move |_| {
-            show_devices_dialog(
-                Arc::clone(&ctx_d),
-                aid,
-                &jid,
-                Some(dlg_d.upcast_ref::<gtk::Widget>()),
-            );
+    let diag_row = adw::ActionRow::builder()
+        .title("Encryption Diagnostics")
+        .subtitle("Check live PEP device lists, prekey health, and recent encryption errors")
+        .activatable(true)
+        .build();
+    diag_row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+    let ctx_dg = Arc::clone(ctx);
+    let dlg_dg = dlg.clone();
+    diag_row.connect_activated(move |_| {
+        let c2 = Arc::clone(&ctx_dg);
+        let d2 = dlg_dg.clone();
+        pick_account_then(&ctx_dg, &dlg_dg, move |acc| {
+            show_encryption_diagnostics(Arc::clone(&c2), &acc, Some(d2.upcast_ref::<gtk::Widget>()));
         });
-        dev_grp.add(&row);
+    });
+    status_grp.add(&diag_row);
+    page.add(&status_grp);
+
+    let dev_grp = adw::PreferencesGroup::builder()
+        .title("Your devices")
+        .description("Compare fingerprints, show QR codes, or back up encryption keys")
+        .build();
+    let accounts = ctx.core.accounts.list();
+    if accounts.is_empty() {
+        dev_grp.add(&adw::ActionRow::builder().title("No accounts").build());
+    } else {
+        for acc in accounts {
+            let row = adw::ActionRow::builder()
+                .title(widgets::escape(&acc.display_name()))
+                .subtitle(widgets::escape(&acc.row.jid))
+                .activatable(true)
+                .build();
+            row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+            let ctx_d = Arc::clone(ctx);
+            let dlg_d = dlg.clone();
+            let aid = acc.row.id;
+            let jid = acc.row.jid.clone();
+            row.connect_activated(move |_| {
+                show_devices_dialog(
+                    Arc::clone(&ctx_d),
+                    aid,
+                    &jid,
+                    Some(dlg_d.upcast_ref::<gtk::Widget>()),
+                );
+            });
+            dev_grp.add(&row);
+        }
     }
     page.add(&dev_grp);
 }
@@ -1066,13 +1602,19 @@ pub fn show_encryption_diagnostics(
     dlg.present(parent);
 }
 
-fn populate_storage_page(
+fn populate_general_storage(
     ctx: &Arc<AppContext>,
     dlg: &adw::PreferencesDialog,
     page: &adw::PreferencesPage,
+    groups: &BTreeMap<String, adw::PreferencesGroup>,
 ) {
-    let g = adw::PreferencesGroup::builder().title("Usage").build();
-    page.add(&g);
+    let g = if let Some(existing) = groups.get("Storage") {
+        existing.clone()
+    } else {
+        let created = adw::PreferencesGroup::builder().title("Storage").build();
+        page.add(&created);
+        created
+    };
 
     let cache_row = adw::ActionRow::builder()
         .title("Cache")
@@ -1147,6 +1689,8 @@ fn populate_storage_page(
                         let p = ent.path();
                         if p.is_file() {
                             let _ = std::fs::remove_file(p);
+                        } else if p.is_dir() {
+                            let _ = std::fs::remove_dir_all(p);
                         }
                     }
                 }

@@ -728,6 +728,87 @@ fn files_aesgcm_roundtrip_tamper_detection_and_helpers() {
 }
 
 #[tokio::test]
+async fn auto_download_respects_global_default_size_strangers_and_account_override() {
+    let tmp = TempDirGuard::new("auto_download");
+    let core = Core::new_in_memory(tmp.paths()).unwrap();
+
+    // Global preference defaults to 5 MB
+    assert_eq!(core.settings.get_i64("chats.auto_download_mb"), 5);
+
+    let alice = core
+        .accounts
+        .add("alice@example.com", None, "none", None)
+        .await
+        .unwrap();
+    let aid = alice.row.id;
+
+    // Add bob to roster
+    let item_el = Element::from_xml(
+        "<item xmlns='jabber:iq:roster' jid='bob@example.com' name='Bob' subscription='both'/>",
+    )
+    .unwrap();
+    core.roster.apply_item(aid, &item_el).await.unwrap();
+
+    let contact_chat = core
+        .chats
+        .get_or_create(aid, "bob@example.com", "chat", "Bob", true, false)
+        .await
+        .unwrap();
+    let stranger_chat = core
+        .chats
+        .get_or_create(aid, "stranger@example.com", "chat", "", true, false)
+        .await
+        .unwrap();
+
+    let make_att = |size: Option<i64>| ward_storage::AttachmentRow {
+        id: 1,
+        message_id: 1,
+        url: "https://files.example.com/pic.png".into(),
+        name: "pic.png".into(),
+        mime: "image/png".into(),
+        size,
+        width: None,
+        height: None,
+        duration: None,
+        sha256: String::new(),
+        aes_key: String::new(),
+        aes_iv: String::new(),
+        thumbnail: String::new(),
+        local_path: String::new(),
+        state: "remote".into(),
+    };
+
+    // <= 5 MB from contact auto-downloads; > 5 MB does not
+    assert_eq!(core.files.effective_auto_download_bytes(aid), 5_000_000);
+    assert!(core.files.should_auto_download(&contact_chat, &make_att(Some(5_000_000)), false));
+    assert!(core.files.should_auto_download(&contact_chat, &make_att(None), false));
+    assert!(!core.files.should_auto_download(&contact_chat, &make_att(Some(5_000_001)), false));
+
+    // Stranger attachments blocked by default, allowed when privacy.stranger_media is true
+    assert!(!core.files.should_auto_download(&stranger_chat, &make_att(Some(100_000)), false));
+    core.settings
+        .set("privacy.stranger_media", serde_json::json!(true))
+        .unwrap();
+    assert!(core.files.should_auto_download(&stranger_chat, &make_att(Some(100_000)), false));
+
+    // Global 0 (Never) disables auto-download
+    core.settings
+        .set("chats.auto_download_mb", serde_json::json!(0))
+        .unwrap();
+    assert_eq!(core.files.effective_auto_download_bytes(aid), 0);
+    assert!(!core.files.should_auto_download(&contact_chat, &make_att(Some(1_000)), false));
+
+    // Per-account override takes precedence over global setting
+    core.accounts
+        .set_option(aid, "autodownload_mb", serde_json::json!(10))
+        .await
+        .unwrap();
+    assert_eq!(core.files.effective_auto_download_bytes(aid), 10_000_000);
+    assert!(core.files.should_auto_download(&contact_chat, &make_att(Some(9_000_000)), false));
+    assert!(!core.files.should_auto_download(&contact_chat, &make_att(Some(11_000_000)), false));
+}
+
+#[tokio::test]
 async fn roster_and_muc_operations() {
     let tmp = TempDirGuard::new("roster_muc");
     let core = Core::new_in_memory(tmp.paths()).unwrap();

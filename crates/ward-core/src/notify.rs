@@ -2,7 +2,8 @@
 //! dispatch via `zbus` (mirrors `ward/core/notify.py`).
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use tracing::debug;
@@ -18,6 +19,7 @@ pub struct Notifier {
     core: Weak<Core>,
     pending: RwLock<HashMap<i64, usize>>,
     dbus_ids: RwLock<HashMap<String, u32>>,
+    last_sound_at: Mutex<Option<Instant>>,
 }
 
 impl Notifier {
@@ -26,7 +28,30 @@ impl Notifier {
             core,
             pending: RwLock::new(HashMap::new()),
             dbus_ids: RwLock::new(HashMap::new()),
+            last_sound_at: Mutex::new(None),
         }
+    }
+
+    /// Returns `true` if a message notification sound is allowed at `now` according to
+    /// `notify.sound_cooldown` (in seconds; 0 disables throttling), updating the timestamp
+    /// when allowed so rapid bursts only play one sound.
+    pub fn allow_sound_at(&self, now: Instant) -> bool {
+        let cooldown_secs = self
+            .core()
+            .map(|c| c.settings.get_i64("notify.sound_cooldown").max(0) as u64)
+            .unwrap_or(2);
+        if cooldown_secs == 0 {
+            return true;
+        }
+        let min_gap = Duration::from_secs(cooldown_secs);
+        let mut guard = self.last_sound_at.lock().unwrap();
+        if let Some(prev) = *guard
+            && now.saturating_duration_since(prev) < min_gap
+        {
+            return false;
+        }
+        *guard = Some(now);
+        true
     }
 
     fn core(&self) -> Option<Arc<Core>> {
@@ -259,7 +284,8 @@ impl Notifier {
             preview
         };
 
-        let sound = if core.settings.get_bool("notify.sounds") {
+        let sound = if core.settings.get_bool("notify.sounds") && self.allow_sound_at(Instant::now())
+        {
             if chat.row.is_request {
                 "notify.sound_request".to_string()
             } else if important {
@@ -381,5 +407,41 @@ impl Notifier {
         .map_err(|e| crate::CoreError::Other(format!("Notifications D-Bus unavailable: {e}")))?;
         let _: () = proxy.call("CloseNotification", &(id,)).await.unwrap_or(());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WardPaths;
+
+    #[test]
+    fn sound_cooldown_throttles_bursts_and_respects_zero() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ward-notify-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths =
+            WardPaths::resolve_with(None, Some(tmp.clone()), &tmp, None, None, None, None, None);
+        paths.ensure_all().unwrap();
+        let core = Core::new_in_memory(paths).unwrap();
+
+        assert_eq!(core.settings.get_i64("notify.sound_cooldown"), 2);
+        let t0 = Instant::now();
+        assert!(core.notifier.allow_sound_at(t0));
+        assert!(!core.notifier.allow_sound_at(t0 + Duration::from_millis(500)));
+        assert!(!core.notifier.allow_sound_at(t0 + Duration::from_millis(1999)));
+        assert!(core.notifier.allow_sound_at(t0 + Duration::from_secs(2)));
+        assert!(!core.notifier.allow_sound_at(t0 + Duration::from_millis(2500)));
+
+        // Setting cooldown to 0 disables throttling
+        core.settings
+            .set("notify.sound_cooldown", serde_json::json!(0))
+            .unwrap();
+        assert!(core.notifier.allow_sound_at(t0 + Duration::from_millis(2600)));
+        assert!(core.notifier.allow_sound_at(t0 + Duration::from_millis(2600)));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

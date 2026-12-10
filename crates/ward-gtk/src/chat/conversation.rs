@@ -63,7 +63,6 @@ struct ConvInner {
     self_weak: RefCell<Weak<ConvInner>>,
     ctx: Arc<AppContext>,
     root: gtk::Box,
-    resync_button: gtk::Button,
     title_avatar: widgets::Avatar,
     title_label: gtk::Label,
     subtitle_label: gtk::Label,
@@ -177,17 +176,9 @@ impl ConversationView {
         }
         header.pack_start(&sidebar_button);
 
-        let resync_button = gtk::Button::builder()
-            .icon_name("view-refresh-symbolic")
-            .css_classes(["flat"])
-            .tooltip_text("Re-sync chat history from the server")
-            .sensitive(false)
-            .build();
-        header.pack_start(&resync_button);
-
         let title_button = gtk::Button::builder()
             .css_classes(["flat"])
-            .tooltip_text("Details")
+            .tooltip_text("Chat details")
             .build();
         let tb = gtk::Box::builder().spacing(8).build();
         let title_avatar = widgets::Avatar::new(28, "?", "", None);
@@ -469,7 +460,6 @@ impl ConversationView {
             self_weak: RefCell::new(Weak::new()),
             ctx: Arc::clone(&ctx),
             root: root.clone(),
-            resync_button: resync_button.clone(),
             title_avatar,
             title_label,
             subtitle_label,
@@ -845,14 +835,6 @@ impl ConversationView {
                     && let Some(ref c) = *i.chat.borrow()
                 {
                     i.ctx.open_details(c.row.id);
-                }
-            });
-        }
-        {
-            let iw = Rc::downgrade(&inner);
-            resync_button.connect_clicked(move |_| {
-                if let Some(i) = iw.upgrade() {
-                    i.resync_history();
                 }
             });
         }
@@ -1237,6 +1219,9 @@ impl ConvInner {
             i.search_button.set_active(true);
             i.search_entry.grab_focus();
         });
+        add_chat_act!("resync", |i: &Rc<ConvInner>, _| {
+            i.resync_history();
+        });
         add_chat_act!("pin", |i: &Rc<ConvInner>, ch: ChatRuntime| {
             let ctx = Arc::clone(&i.ctx);
             let cid = ch.row.id;
@@ -1310,7 +1295,6 @@ impl ConvInner {
         self.typing_banner.set_reveal_child(false);
         self.banner.set_reveal_child(false);
         self.last_banner_key.borrow_mut().clear();
-        self.resync_button.set_sensitive(false);
         self.call_button.set_visible(false);
         self.video_call_button.set_visible(false);
         self.members_button.set_visible(false);
@@ -2434,7 +2418,6 @@ impl ConvInner {
         if let Some(ref comp) = *self.composer.borrow() {
             comp.set_encryption_class(enc_cls);
         }
-        self.resync_button.set_sensitive(true);
     }
 
     fn update_typing_banner(&self) {
@@ -2745,6 +2728,7 @@ impl ConvInner {
         let sec = gio::Menu::new();
         sec.append(Some("Details"), Some("chat.details"));
         sec.append(Some("Search"), Some("chat.search"));
+        sec.append(Some("Re-sync history"), Some("chat.resync"));
         if chat.is_group() {
             sec.append(Some("Invite…"), Some("chat.invite"));
         }

@@ -2,6 +2,17 @@
 
 All notable changes to **Ward-Rust** (`https://github.com/smiley-mcsmiles/Ward-Rust`) are documented in this file.
 
+## v1.1.6 (2026-12-10)
+
+- **Automatic Attachment Downloads**:
+  - Added **Auto-download attachments** under **Preferences → Chats → Media** (`chats.auto_download_mb`, defaulting to **5 MB** with choices from **Never** up to **100 MB**), enforcing byte limits even when incoming stanzas omit `<size>`, respecting stranger media privacy, and refreshing open chats live once downloaded.
+- **Notifications & Preferences Improvements**:
+  - Added **Minimum time between sounds** (`notify.sound_cooldown`, default **2 s**, configurable `0–60 s`) to prevent overlapping sounds when multiple messages arrive in a burst.
+  - Replaced plain text entries for **Quiet hours** and **Highlight words** with interactive controls (enable switch + 24-hour From/Until pickers; add/remove word list).
+  - Consolidated **Storage** into **General** (reducing tabs from 9 to 8 and enlarging the dialog to `760×660` so tabs never truncate), fixed recursive cache clearing, masked TURN passwords/secrets with `PasswordEntryRow`, coupled master-toggle sensitivity dimming, populated live PipeWire/PulseAudio audio devices with live call gain updates, reorganized Encryption diagnostics & Account subpages, split Devices management into **Backup & Restore** vs destructive **Reset keys**, formatted device protocol labels cleanly, moved **Re-sync history** into the chat menu, and hid developer tools from the main menu when `advanced.devtools` is off.
+- **Composer Crash Fix**:
+  - Fixed a `RefCell already mutably borrowed` panic when editing a message and pressing Send.
+
 ## v1.1.5 (2026-12-08)
 
 - **Voice & Video Calls (Jingle / WebRTC / TURN / Linux Audio)**:

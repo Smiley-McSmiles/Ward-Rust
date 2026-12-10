@@ -534,11 +534,23 @@ impl Files {
     }
 
     pub async fn download_attachment(&self, att: &AttachmentRow, account_id: i64) -> Result<PathBuf> {
+        self.download_attachment_with_limit(att, account_id, None).await
+    }
+
+    pub async fn download_attachment_with_limit(
+        &self,
+        att: &AttachmentRow,
+        account_id: i64,
+        max_bytes: Option<u64>,
+    ) -> Result<PathBuf> {
         let Some(core) = self.core() else {
             return Err(CoreError::Other("core dropped".into()));
         };
         if !att.local_path.is_empty() && Path::new(&att.local_path).exists() {
             return Ok(PathBuf::from(&att.local_path));
+        }
+        if self.transfers.read().unwrap().contains_key(&att.id) {
+            return Err(CoreError::Other("download already in progress".into()));
         }
 
         let (https_url, parsed_key, parsed_iv) = if att.url.starts_with("aesgcm://") {
@@ -594,21 +606,46 @@ impl Files {
         let mut opts = HttpRequestOptions::new();
         opts.timeout = Duration::from_secs(300);
         opts.proxy_url = core.proxy_for_account(account_id);
-        tracing::debug!(att_id, name = %att.name, url = %https_url, "download_attachment: starting HTTP GET");
+        opts.max_bytes = max_bytes;
+        tracing::debug!(att_id, name = %att.name, url = %https_url, ?max_bytes, "download_attachment: starting HTTP GET");
         let dl_res = core
             .http
             .download_file(&https_url, &dl_target, Some(transfer), opts)
             .await;
         self.transfers.write().unwrap().remove(&att.id);
 
-        if let Err(e) = dl_res {
-            let _ = std::fs::remove_file(&dl_target);
-            let _ = core
-                .db
-                .run(move |db| db.update_attachment_state(att_id, "failed", None))
-                .await;
-            return Err(e);
-        }
+        let resp = match dl_res {
+            Ok(r) if r.status < 300 => r,
+            Ok(r) => {
+                let _ = std::fs::remove_file(&dl_target);
+                let _ = core
+                    .db
+                    .run(move |db| db.update_attachment_state(att_id, "failed", None))
+                    .await;
+                return Err(CoreError::Http {
+                    status: r.status,
+                    message: format!("download failed (HTTP {})", r.status),
+                });
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&dl_target);
+                // If an automatic download stopped because the remote file exceeded max_bytes,
+                // leave it as "remote" so the user sees a normal Download button instead of "Failed".
+                let state = if max_bytes.is_some()
+                    && matches!(&e, CoreError::Http { message, .. } if message.contains("larger than allowed"))
+                {
+                    "remote"
+                } else {
+                    "failed"
+                };
+                let _ = core
+                    .db
+                    .run(move |db| db.update_attachment_state(att_id, state, None))
+                    .await;
+                return Err(e);
+            }
+        };
+        let _ = resp;
 
         if let (Some(k), Some(iv)) = (parsed_key, parsed_iv) {
             let src = dl_target.clone();
@@ -668,31 +705,64 @@ impl Files {
         Ok(final_path)
     }
 
-    pub fn should_auto_download(&self, chat: &ChatRuntime, att: &AttachmentRow) -> bool {
+    /// Effective automatic download limit in bytes (0 = disabled).
+    /// Uses the per-account `autodownload_mb` override if explicitly set; otherwise
+    /// follows the global `chats.auto_download_mb` preference (default 5 MB).
+    pub fn effective_auto_download_bytes(&self, account_id: i64) -> u64 {
+        let Some(core) = self.core() else {
+            return 0;
+        };
+        let mb = core
+            .accounts
+            .get(account_id)
+            .and_then(|acc| acc.row.options.get("autodownload_mb").and_then(|v| v.as_i64()))
+            .unwrap_or_else(|| core.settings.get_i64("chats.auto_download_mb"));
+        (mb.max(0) as u64).saturating_mul(1_000_000)
+    }
+
+    pub fn should_auto_download(
+        &self,
+        chat: &ChatRuntime,
+        att: &AttachmentRow,
+        outgoing: bool,
+    ) -> bool {
         let Some(core) = self.core() else {
             return false;
         };
-        let policy = core.settings.get_str("files.auto_download");
-        let max_bytes = (core.settings.get_i64("files.auto_download_max_mb").max(0) as u64) * 1_048_576;
+        if att.url.is_empty() {
+            return false;
+        }
+        if !att.local_path.is_empty() && Path::new(&att.local_path).exists() {
+            return false;
+        }
+        if matches!(att.state.as_str(), "downloading" | "uploading") {
+            return false;
+        }
+        let max_bytes = self.effective_auto_download_bytes(chat.row.account_id);
+        if max_bytes == 0 {
+            return false;
+        }
+        let allow_strangers = core.settings.get_bool("privacy.stranger_media");
+        if chat.row.is_request && !allow_strangers {
+            return false;
+        }
+        if chat.row.chat_type == "chat" && !outgoing {
+            let in_roster = core
+                .roster
+                .contacts
+                .get(chat.row.account_id, &chat.row.jid)
+                .is_some_and(|c| c.row.in_roster);
+            if !in_roster && !allow_strangers {
+                return false;
+            }
+        }
         if let Some(sz) = att.size
-            && max_bytes > 0
+            && sz > 0
             && (sz as u64) > max_bytes
         {
             return false;
         }
-        match policy.as_str() {
-            "never" => false,
-            "always" => true,
-            "contacts" => {
-                chat.row.chat_type == "groupchat"
-                    || core
-                        .roster
-                        .contacts
-                        .get(chat.row.account_id, &chat.row.jid)
-                        .is_some_and(|c| c.row.in_roster)
-            }
-            _ => false,
-        }
+        true
     }
 
     /// Delete a cached media/thumbnail file if and only if it resides inside `paths.cache_dir()`.

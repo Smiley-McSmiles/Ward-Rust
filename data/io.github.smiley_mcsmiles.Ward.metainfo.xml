@@ -77,6 +77,16 @@
     <keyword>Messenger</keyword>
   </keywords>
   <releases>
+    <release version="1.1.6" date="2026-12-10">
+      <description>
+        <ul>
+          <li>Add automatic attachment downloads under a configurable size limit in Preferences → Chats → Media (default 5 MB)</li>
+          <li>Add notification sound cooldown (default 2 seconds) plus interactive Quiet hours and Highlight words controls</li>
+          <li>Polish Preferences, Devices, Details, and main window menus: consolidate Storage under General, mask TURN credentials, dim disabled sections, populate live audio devices, and separate destructive key reset actions</li>
+          <li>Fix a crash when sending an edited message</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.5" date="2026-12-08">
       <description>
         <ul>

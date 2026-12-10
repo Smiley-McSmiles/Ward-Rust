@@ -23,6 +23,26 @@ const TRUST_CHOICES: &[(&str, &str, &str, &str)] = &[
     ("distrusted", "DISTRUSTED", "Distrusted", "This device gets no messages"),
 ];
 
+fn format_device_versions(raw: &str) -> String {
+    let mut labels = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let lbl = match part {
+            "pq" | "pqxdh" | "spqr" => "Ward PQ",
+            "omemo2" => "OMEMO 2",
+            "omemo" | "omemo-legacy" => "OMEMO (legacy)",
+            other => other,
+        };
+        if !labels.contains(&lbl) {
+            labels.push(lbl);
+        }
+    }
+    if labels.is_empty() {
+        raw.to_string()
+    } else {
+        labels.join(", ")
+    }
+}
+
 pub fn show_share_dialog(
     parent: Option<&gtk::Widget>,
     title: &str,
@@ -240,8 +260,8 @@ pub fn show_devices_dialog(
     };
 
     if own {
-        let tools = base.group(
-            "Manage",
+        let backup = base.group(
+            "Backup & Restore",
             "Back up this device's encryption keys before reinstalling Ward or moving to another computer",
         );
         let expd = adw::ActionRow::builder()
@@ -249,62 +269,74 @@ pub fn show_devices_dialog(
             .subtitle("Its OMEMO identity and sessions, in a passphrase-protected file")
             .activatable(true)
             .build();
+        expd.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
         let d1 = dlg.clone();
         expd.connect_activated(move |_| d1.export_device());
-        tools.add(&expd);
+        backup.add(&expd);
 
         let impd = adw::ActionRow::builder()
             .title("Import a device…")
             .subtitle("Restore an exported device; use it on one computer only")
             .activatable(true)
             .build();
+        impd.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
         let d2 = dlg.clone();
         impd.connect_activated(move |_| d2.import_device());
-        tools.add(&impd);
-
-        let cleg = adw::ActionRow::builder()
-            .title("Remove legacy OMEMO…")
-            .subtitle("Delete this device's legacy (0.3) keys, bundle and device list entry")
-            .activatable(true)
-            .build();
-        let d3 = dlg.clone();
-        cleg.connect_activated(move |_| d3.forget_legacy());
-        tools.add(&cleg);
-
-        let rst = adw::ActionRow::builder()
-            .title("Reset OMEMO identity…")
-            .subtitle("Start over with a new identity; contacts must verify this device again")
-            .activatable(true)
-            .build();
-        let d4 = dlg.clone();
-        rst.connect_activated(move |_| d4.reset_omemo_identity());
-        tools.add(&rst);
-
-        let rst_pq = adw::ActionRow::builder()
-            .title("Reset Ward PQ identity…")
-            .subtitle("Start over with a new post-quantum identity")
-            .activatable(true)
-            .build();
-        let d5 = dlg.clone();
-        rst_pq.connect_activated(move |_| d5.reset_pq_identity());
-        tools.add(&rst_pq);
+        backup.add(&impd);
 
         let exp = adw::ActionRow::builder()
             .title("Export trust decisions…")
             .subtitle("A passphrase-protected file to move them to another computer")
             .activatable(true)
             .build();
+        exp.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
         let d6 = dlg.clone();
         exp.connect_activated(move |_| d6.export_trust());
-        tools.add(&exp);
+        backup.add(&exp);
 
         let imp = adw::ActionRow::builder()
             .title("Import trust decisions…")
+            .subtitle("Restore verified and trusted device decisions from a backup")
             .activatable(true)
             .build();
+        imp.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
         let d7 = dlg.clone();
         imp.connect_activated(move |_| d7.import_trust());
-        tools.add(&imp);
+        backup.add(&imp);
+
+        let reset_grp = base.group(
+            "Reset keys",
+            "Destructive actions that remove or replace this device's encryption keys",
+        );
+        let cleg = adw::ActionRow::builder()
+            .title("Remove legacy OMEMO…")
+            .subtitle("Delete this device's legacy (0.3) keys, bundle and device list entry")
+            .activatable(true)
+            .build();
+        cleg.add_css_class("error");
+        let d3 = dlg.clone();
+        cleg.connect_activated(move |_| d3.forget_legacy());
+        reset_grp.add(&cleg);
+
+        let rst = adw::ActionRow::builder()
+            .title("Reset OMEMO identity…")
+            .subtitle("Start over with a new identity; contacts must verify this device again")
+            .activatable(true)
+            .build();
+        rst.add_css_class("error");
+        let d4 = dlg.clone();
+        rst.connect_activated(move |_| d4.reset_omemo_identity());
+        reset_grp.add(&rst);
+
+        let rst_pq = adw::ActionRow::builder()
+            .title("Reset Ward PQ identity…")
+            .subtitle("Start over with a new post-quantum identity")
+            .activatable(true)
+            .build();
+        rst_pq.add_css_class("error");
+        let d5 = dlg.clone();
+        rst_pq.connect_activated(move |_| d5.reset_pq_identity());
+        reset_grp.add(&rst_pq);
     } else {
         let tools = base.group("Manage", "");
         let forget = adw::ActionRow::builder()
@@ -464,7 +496,7 @@ impl DevicesDialog {
         };
         let mut sub = Vec::new();
         if !d.versions.is_empty() {
-            sub.push(d.versions.clone());
+            sub.push(format_device_versions(&d.versions));
         }
         if d.fingerprint.is_empty() {
             sub.push("invalid identity key".to_string());

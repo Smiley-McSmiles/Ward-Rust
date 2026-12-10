@@ -50,6 +50,7 @@ pub struct Sidebar {
     title: adw::WindowTitle,
     account_avatar: Avatar,
     account_popover: gtk::Popover,
+    main_menu_button: gtk::MenuButton,
     status_rev: gtk::Revealer,
     status_label: gtk::Label,
     status_button: gtk::Button,
@@ -79,6 +80,28 @@ pub struct Sidebar {
     callbacks: Rc<RefCell<Option<SidebarCallbacks>>>,
 }
 
+fn build_main_menu(devtools: bool) -> gio::Menu {
+    let main_menu = gio::Menu::new();
+    let sec1 = gio::Menu::new();
+    sec1.append(Some("Preferences"), Some("app.preferences"));
+    sec1.append(Some("Keyboard Shortcuts"), Some("win.show-help-overlay"));
+    sec1.append(Some("About Ward"), Some("app.about"));
+    main_menu.append_section(None, &sec1);
+
+    let tools = gio::Menu::new();
+    tools.append(Some("Server administration"), Some("win.admin"));
+    if devtools {
+        tools.append(Some("XML console"), Some("win.xml-console"));
+        tools.append(Some("Service discovery"), Some("win.disco"));
+    }
+    main_menu.append_section(None, &tools);
+
+    let sec3 = gio::Menu::new();
+    sec3.append(Some("Quit"), Some("app.quit"));
+    main_menu.append_section(None, &sec3);
+    main_menu
+}
+
 impl Sidebar {
     pub fn new(ctx: Arc<AppContext>) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -102,23 +125,7 @@ impl Sidebar {
         header.pack_start(&account_button);
 
         // Main menu
-        let main_menu = gio::Menu::new();
-        let sec1 = gio::Menu::new();
-        sec1.append(Some("Preferences"), Some("app.preferences"));
-        sec1.append(Some("Keyboard Shortcuts"), Some("win.show-help-overlay"));
-        sec1.append(Some("About Ward"), Some("app.about"));
-        main_menu.append_section(None, &sec1);
-
-        let tools = gio::Menu::new();
-        tools.append(Some("Server administration"), Some("win.admin"));
-        tools.append(Some("XML console"), Some("win.xml-console"));
-        tools.append(Some("Service discovery"), Some("win.disco"));
-        main_menu.append_section(None, &tools);
-
-        let sec3 = gio::Menu::new();
-        sec3.append(Some("Quit"), Some("app.quit"));
-        main_menu.append_section(None, &sec3);
-
+        let main_menu = build_main_menu(ctx.core.settings.get_bool("advanced.devtools"));
         let main_menu_button = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
             .menu_model(&main_menu)
@@ -136,7 +143,7 @@ impl Sidebar {
         let new_button = gtk::MenuButton::builder()
             .icon_name("list-add-symbolic")
             .menu_model(&new_menu)
-            .tooltip_text("New chat")
+            .tooltip_text("New chat, group, or contact")
             .build();
         header.pack_end(&new_button);
 
@@ -251,6 +258,7 @@ impl Sidebar {
             title,
             account_avatar,
             account_popover,
+            main_menu_button,
             status_rev,
             status_label,
             status_button,
@@ -649,6 +657,9 @@ impl Sidebar {
             } else {
                 self.chat_list.remove_css_class("compact");
             }
+        } else if key == "advanced.devtools" {
+            let menu = build_main_menu(self.ctx.core.settings.get_bool("advanced.devtools"));
+            self.main_menu_button.set_menu_model(Some(&menu));
         } else if key.starts_with("appearance.") || key == "chats.show_typing" {
             self.rebuild_chats();
         }

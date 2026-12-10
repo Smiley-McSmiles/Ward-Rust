@@ -918,15 +918,26 @@ impl ChatService {
                 }
             }
 
-            if mode == "live" && !view.attachments.is_empty() {
-                for att in &view.attachments {
-                    if core.files.should_auto_download(&chat, att) {
-                        let c2 = core.clone();
-                        let att_c = att.clone();
-                        let aid = chat.row.account_id;
-                        core.spawn(async move {
-                            let _ = c2.files.download_attachment(&att_c, aid).await;
-                        });
+            if mode != "scrollback" && !view.attachments.is_empty() {
+                let limit = core.files.effective_auto_download_bytes(chat.row.account_id);
+                if limit > 0 {
+                    for att in &view.attachments {
+                        if core.files.should_auto_download(&chat, att, outgoing) {
+                            let c2 = core.clone();
+                            let att_c = att.clone();
+                            let aid = chat.row.account_id;
+                            let cid = chat.row.id;
+                            let mid = view.row.id;
+                            core.spawn(async move {
+                                let _ = c2
+                                    .files
+                                    .download_attachment_with_limit(&att_c, aid, Some(limit))
+                                    .await;
+                                if let Ok(Some(updated)) = c2.chats.reload_message(cid, mid).await {
+                                    c2.emit(CoreEvent::MessageUpdated(updated.row));
+                                }
+                            });
+                        }
                     }
                 }
             }
