@@ -36,7 +36,11 @@ fn is_hex_64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn pct_decode(s: &str) -> String {
+fn is_omemo_fingerprint(s: &str) -> bool {
+    matches!(s.len(), 64 | 66) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn pct_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -122,7 +126,7 @@ pub fn parse_xmpp(uri: &str) -> Option<XmppUri> {
             if let Some(id_str) = k.strip_prefix("omemo-sid-")
                 && !id_str.is_empty() && id_str.bytes().all(|b| b.is_ascii_digit())
                     && let Ok(dev) = id_str.parse::<u32>() {
-                        if is_hex_64(&v) {
+                        if is_omemo_fingerprint(&v) {
                             out.omemo.insert(dev, v.to_ascii_lowercase());
                         }
                         continue;
@@ -160,7 +164,7 @@ pub fn build_xmpp(
     for (k, v) in params {
         items.push(format!(
             "{}={}",
-            pct_encode(k, b"@!$&'()*+,=:"),
+            pct_encode(k, b"@!$&'()*+,:"),
             pct_encode(v, b"@!$&'()*+,=:")
         ));
     }
@@ -192,7 +196,11 @@ pub fn parse_aesgcm(uri: &str) -> Option<AesgcmLink> {
     }
     let rest = &trimmed[9..];
     let (base, frag) = rest.split_once('#')?;
-    if frag.is_empty() || frag.len() % 2 != 0 || !frag.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if base.is_empty()
+        || frag.is_empty()
+        || frag.len() % 2 != 0
+        || !frag.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
     let raw = hex::decode(frag).ok()?;
@@ -209,12 +217,25 @@ pub fn parse_aesgcm(uri: &str) -> Option<AesgcmLink> {
 }
 
 pub fn build_aesgcm(https_url: &str, iv: &[u8], key: &[u8]) -> Result<String> {
-    let rest = https_url.strip_prefix("https://").ok_or_else(|| {
-        XmppError::Io(std::io::Error::new(
+    if https_url.len() < 8 || !https_url[..8].eq_ignore_ascii_case("https://") {
+        return Err(XmppError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "aesgcm links require an https:// URL",
-        ))
-    })?;
+        )));
+    }
+    let rest = &https_url[8..];
+    if rest.is_empty() {
+        return Err(XmppError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "aesgcm URL missing host",
+        )));
+    }
+    if !matches!(iv.len(), 12 | 16) || key.len() != 32 {
+        return Err(XmppError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "aesgcm requires a 12- or 16-byte IV and 32-byte key",
+        )));
+    }
     let mut combined = Vec::with_capacity(iv.len() + key.len());
     combined.extend_from_slice(iv);
     combined.extend_from_slice(key);

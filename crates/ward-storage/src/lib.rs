@@ -20,9 +20,12 @@ use thiserror::Error;
 pub use db::{Database, DbHandle, MIGRATIONS, latest_schema_version, load_scheduled, save_scheduled};
 pub use models::{
     AccountRow, AttachmentRow, CapsRow, ChatPreview, ChatRow, ContactRow, MamStateRow,
-    MessageEditRow, MessageRow, NewAttachment, NewMessage, OccupantRow, OmemoDeviceRow,
-    PendingOpRow, PgpKeyRow, PqDeviceRow, ReactionRow, ReceiptRow, RequestRow, ScheduledRow,
-    SearchHit, status as message_status,
+    MatrixAccountDataRow, MatrixCryptoAccountRow, MatrixDeviceRow, MatrixMegolmInboundRow,
+    MatrixMegolmOutboundRow, MatrixOlmSessionRow, MatrixPollVoteRow, MatrixReadReceiptRow,
+    MatrixRoomRow, MatrixSpaceChildRow, MatrixUtdEventRow, MatrixWidgetRow, MessageEditRow,
+    MessageRow, NewAttachment, NewMessage, OccupantRow, OmemoDeviceRow, PendingOpRow, PgpKeyRow,
+    PqDeviceRow, Protocol, ReactionRow, ReceiptRow, RequestRow, ScheduledRow, SearchHit,
+    status as message_status,
 };
 pub use paths::{APP_ID, APP_NAME, WardPaths};
 pub use schema::{

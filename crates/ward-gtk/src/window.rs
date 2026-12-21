@@ -312,6 +312,38 @@ impl MainWindow {
             }),
         );
         add_act(
+            "sync-all",
+            &["<Ctrl><Shift>r"],
+            Box::new(|mw| {
+                let ctx = Arc::clone(&mw.ctx);
+                let core = Arc::clone(&ctx.core);
+                let c2 = Arc::clone(&ctx);
+                let sb = mw.sidebar.clone();
+                let conv = mw.conversation.clone();
+                ctx.toast("Syncing XMPP and Matrix accounts…");
+                ctx.spawn_bg(
+                    async move { core.resync_history(None).await },
+                    move |rep| {
+                        sb.refresh_all();
+                        if let Some(cid) = conv.current_chat_id() {
+                            conv.open_chat(cid, None);
+                        }
+                        if !rep.errors.is_empty() {
+                            c2.toast(&format!(
+                                "Sync completed with errors: {}",
+                                rep.errors.join("; ")
+                            ));
+                        } else {
+                            c2.toast(&format!(
+                                "Synced: {} XMPP pages, {} Matrix messages, {} keys",
+                                rep.xmpp_messages, rep.matrix_messages, rep.restored_keys
+                            ));
+                        }
+                    },
+                );
+            }),
+        );
+        add_act(
             "saved-messages",
             &["<Ctrl><Shift>s"],
             Box::new(|mw| mw.open_saved_messages()),
@@ -495,7 +527,7 @@ impl MainWindow {
                     widgets::alert(
                         Some(&mw.window),
                         "Turn on developer tools?",
-                        "The XML console shows the raw protocol, including message contents.",
+                        "The Protocol console shows the raw protocol, including message contents.",
                         &[
                             ("cancel", "Cancel", adw::ResponseAppearance::Default),
                             ("on", "Turn on", adw::ResponseAppearance::Suggested),
@@ -796,15 +828,27 @@ impl MainWindow {
         if !self.need_account() {
             return;
         }
-        let Some(acc) = self.sidebar.main_account() else {
+        let acc_filter = self.sidebar.account_filter();
+        if !acc_filter.is_empty()
+            && let Some(acc) = self.sidebar.main_account()
+        {
+            let aid = acc.row.id;
+            let core = Arc::clone(&self.ctx.core);
+            let ctx = Arc::clone(&self.ctx);
+            self.ctx.spawn_bg_res(
+                async move { core.chats.open_saved_messages(aid).await },
+                move |chat| ctx.open_chat(chat.row.id, None),
+            );
             return;
-        };
-        let core = Arc::clone(&self.ctx.core);
-        let ctx = Arc::clone(&self.ctx);
-        self.ctx.spawn_bg_res(
-            async move { core.chats.open_saved_messages(acc.row.id).await },
-            move |chat| ctx.open_chat(chat.row.id, None),
-        );
+        }
+        self.pick_enabled_account(|ctx, aid| {
+            let core = Arc::clone(&ctx.core);
+            let ctx_c = Arc::clone(&ctx);
+            ctx.spawn_bg_res(
+                async move { core.chats.open_saved_messages(aid).await },
+                move |chat| ctx_c.open_chat(chat.row.id, None),
+            );
+        });
     }
 
     fn zoom(&self, delta: i64) {

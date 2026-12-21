@@ -9,7 +9,10 @@ pub mod stun;
 pub mod turn;
 
 pub use jingle::{IceCandidate, JingleAction, JmiKind};
-pub use media::{MediaConfig, MediaConnectionState, MediaEvent, MediaFrame, MediaSession, MediaTrackKind};
+pub use media::{
+    FrameTransform, MediaConfig, MediaConnectionState, MediaEvent, MediaFrame, MediaSession,
+    MediaTrackKind, RenegotiationOptions,
+};
 pub use service::{CallCoordinator, CallEvent, CallLogEntry, CallSession, OutboundSignal};
 
 use std::collections::BTreeSet;

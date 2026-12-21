@@ -1,4 +1,5 @@
 /target
+/crates/ward-matrix-jni/target
 /dist
 /build
 /vendor

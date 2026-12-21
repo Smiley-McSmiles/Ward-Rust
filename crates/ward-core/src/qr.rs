@@ -2,8 +2,24 @@
 
 use image::{ImageBuffer, Luma};
 use qrcode::{Color, EcLevel, QrCode};
+use ward_storage::models::Protocol;
+use ward_storage::util::bare_jid;
 
 use crate::{CoreError, Result};
+
+/// Returns true if `id` looks like a Matrix user ID (`@local:server`).
+pub fn is_matrix_user_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed.starts_with('@') && trimmed.contains(':')
+}
+
+/// Build the canonical shareable URI for an account (`https://matrix.to/#/@user:server` or `xmpp:jid`).
+pub fn share_account_uri(protocol: Protocol, account_id: &str) -> String {
+    match protocol {
+        Protocol::Matrix => format!("https://matrix.to/#/{}", account_id.trim()),
+        Protocol::Xmpp => format!("xmpp:{}", bare_jid(account_id)),
+    }
+}
 
 /// Generate a boolean QR code matrix (`true` = dark module) at error correction level M.
 pub fn qr_matrix(text: &str) -> Result<Vec<Vec<bool>>> {

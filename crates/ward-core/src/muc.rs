@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use ward_storage::util::bare_jid;
 use ward_storage::OccupantRow;
-use ward_xmpp::stanzas::{NS_CLIENT, NS_CONFERENCE, NS_NICK, NS_OCCUPANT_ID, NS_STANZAS};
+use ward_xmpp::stanzas::{NS_CLIENT, NS_CONFERENCE, NS_OCCUPANT_ID, NS_STANZAS};
 use ward_xmpp::{forms, pep, uri, Element};
 
 use crate::core::Core;
@@ -647,7 +647,7 @@ impl MucService {
             .to_string();
 
         if ptype == "unavailable" {
-            let mut need_rejoin = false;
+            let mut renamed_to: Option<String> = None;
             if let Some(room) = self
                 .rooms
                 .write()
@@ -656,22 +656,28 @@ impl MucService {
             {
                 if statuses.contains(&303)
                     && let Some(new_nick) = item.and_then(|i| i.attr("nick"))
-                    && let Some(mut old) = room.by_nick.remove(&nick)
+                    && !new_nick.is_empty()
                 {
-                    old.nick = new_nick.to_string();
-                    room.by_nick.insert(new_nick.to_string(), old.clone());
+                    if let Some(mut old) = room.by_nick.remove(&nick) {
+                        old.nick = new_nick.to_string();
+                        room.by_nick.insert(new_nick.to_string(), old);
+                    }
                     if is_self {
                         room.our_nick = new_nick.to_string();
+                        renamed_to = Some(new_nick.to_string());
                     }
                 } else {
                     room.by_nick.remove(&nick);
                     if is_self {
                         room.joined = false;
-                        need_rejoin = statuses.contains(&307) || statuses.contains(&332);
                     }
                 }
             }
-            if is_self {
+            if let Some(new_nick) = renamed_to {
+                core.chats.update_runtime(chat_id, |c| {
+                    c.our_nick = new_nick;
+                });
+            } else if is_self && !statuses.contains(&303) {
                 let reason = if statuses.contains(&301) {
                     "banned"
                 } else if statuses.contains(&307) {
@@ -686,7 +692,6 @@ impl MucService {
                     chat_id,
                     reason: reason.to_string(),
                 });
-                let _ = need_rejoin;
             }
         } else {
             let show = el
@@ -926,7 +931,7 @@ impl MucService {
         Ok(())
     }
 
-    /// XEP-0425 Message Moderation (`urn:xmpp:message-moderate:1`).
+    /// XEP-0425 Message Moderation (`urn:xmpp:message-moderate:1` with legacy v0 fallback).
     pub async fn moderate(
         &self,
         session: &AccountSession,
@@ -935,18 +940,34 @@ impl MucService {
         reason: &str,
     ) -> Result<()> {
         let bare = bare_jid(room_jid);
-        let mut mod_el = Element::new("moderate", ward_xmpp::stanzas::NS_MODERATE)
-            .with_attr("id", stanza_id);
-        mod_el.add_child(Element::new("retract", ward_xmpp::stanzas::NS_RETRACT));
-        if !reason.is_empty() {
-            mod_el.add_child(
-                Element::new("reason", ward_xmpp::stanzas::NS_MODERATE).with_text(reason),
-            );
+        let [mod_v1, mod_v0] = ward_xmpp::stanzas::moderation_request(stanza_id, reason);
+        let prefer_v0 = self.room(session.account_id, &bare).is_some_and(|r| {
+            !r.features.contains(ward_xmpp::stanzas::NS_MODERATE)
+                && r.features.contains(ward_xmpp::stanzas::NS_MODERATE_0)
+        });
+        let (first, fallback) = if prefer_v0 {
+            (mod_v0, mod_v1)
+        } else {
+            (mod_v1, mod_v0)
+        };
+        match session
+            .iq("set", Some(&bare), first, Duration::from_secs(20))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(CoreError::Xmpp(ward_xmpp::XmppError::Stanza { ref condition, .. }))
+                if matches!(
+                    condition.as_str(),
+                    "feature-not-implemented" | "service-unavailable"
+                ) =>
+            {
+                session
+                    .iq("set", Some(&bare), fallback, Duration::from_secs(20))
+                    .await?;
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
-        session
-            .iq("set", Some(&bare), mod_el, Duration::from_secs(20))
-            .await?;
-        Ok(())
     }
 
     /// XEP-0410 MUC Self-Ping check; returns true if still joined.
@@ -1122,7 +1143,7 @@ impl MucService {
     ) -> Result<Vec<ChannelResult>> {
         let mut search = Element::new("search", NS_CHANNEL_SEARCH);
         search.add_child(forms::simple(
-            NS_CHANNEL_SEARCH,
+            "urn:xmpp:channel-search:0:search-params",
             &[("q", vec![query.to_string()])],
             forms::FormKind::Submit,
         ));
@@ -1132,7 +1153,11 @@ impl MucService {
         let mut out = Vec::new();
         if let Some(res) = iq.child("result", NS_CHANNEL_SEARCH) {
             for item in res.children("item", NS_CHANNEL_SEARCH) {
-                let jid = bare_jid(item.attr("jid").unwrap_or(""));
+                let jid = bare_jid(
+                    item.attr("address")
+                        .or_else(|| item.attr("jid"))
+                        .unwrap_or(""),
+                );
                 if jid.is_empty() {
                     continue;
                 }
@@ -1141,7 +1166,8 @@ impl MucService {
                     name: item.attr("name").unwrap_or("").to_string(),
                     description: item.child_text("description", NS_CHANNEL_SEARCH).unwrap_or_default(),
                     users: item
-                        .attr("users")
+                        .attr("nusers")
+                        .or_else(|| item.attr("users"))
                         .and_then(|u| u.parse::<u64>().ok())
                         .unwrap_or(0),
                     is_open: item.attr("is-open").is_none_or(|v| v != "false" && v != "0"),
@@ -1179,9 +1205,4 @@ fn parse_bookmark_item(it: &pep::PepItem) -> Option<Bookmark> {
         password: payload.child_text("password", NS_BOOKMARKS2).unwrap_or_default(),
         autojoin: matches!(payload.attr("autojoin"), Some("true" | "1")),
     })
-}
-
-#[allow(dead_code)]
-fn _unused_nick_const() -> &'static str {
-    NS_NICK
 }

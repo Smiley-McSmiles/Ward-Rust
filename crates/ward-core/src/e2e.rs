@@ -5,7 +5,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, RwLock, Weak};
 
 use serde::{Deserialize, Serialize};
-use ward_xmpp::stanzas::NS_CLIENT;
+use ward_storage::models::Protocol;
+use ward_xmpp::stanzas::is_sce_content;
 use ward_xmpp::Element;
 
 use crate::core::Core;
@@ -79,8 +80,36 @@ impl E2E {
         }
     }
 
+    fn is_matrix_account(&self, chat: &ChatRuntime) -> bool {
+        self.core()
+            .and_then(|c| c.accounts.get(chat.row.account_id))
+            .is_some_and(|a| a.row.protocol == Protocol::Matrix)
+    }
+
+    /// Fail-closed check: once `m.room.encryption` is enabled on a Matrix room,
+    /// it is permanent and irreversible.
+    pub fn is_matrix_encrypted_room(&self, chat: &ChatRuntime) -> bool {
+        if chat.row.encryption == "matrix_e2ee" {
+            return true;
+        }
+        if !self.is_matrix_account(chat) {
+            return false;
+        }
+        let Some(core) = self.core() else {
+            return false;
+        };
+        let aid = chat.row.account_id;
+        let room_id = chat.row.jid.clone();
+        core.db
+            .with_db(|db| Ok(db.get_matrix_room(aid, &room_id)?.is_some_and(|r| r.encrypted)))
+            .unwrap_or(false)
+    }
+
     /// Resolve effective policy: `"always"` | `"when_available"` | `"off"`.
     pub fn policy(&self, chat: &ChatRuntime) -> String {
+        if self.is_matrix_encrypted_room(chat) {
+            return "always".to_string();
+        }
         if matches!(chat.row.encryption.as_str(), "plain" | "off") {
             return "off".to_string();
         }
@@ -114,8 +143,15 @@ impl E2E {
         }
     }
 
-    /// Resolve preferred protocol: `"pq"` | `"omemo2"` | `"omemo-legacy"` | `"pgp"`.
+    /// Resolve preferred protocol: `"pq"` | `"omemo2"` | `"omemo-legacy"` | `"pgp"` | `"matrix_e2ee"` | `"none"`.
     pub fn preferred_protocol(&self, chat: &ChatRuntime) -> String {
+        if self.is_matrix_account(chat) {
+            return if self.is_matrix_encrypted_room(chat) {
+                "matrix_e2ee".to_string()
+            } else {
+                "none".to_string()
+            };
+        }
         match chat.row.encryption.as_str() {
             "pq" | "pqxdh" | "spqr" => return "pq".to_string(),
             "omemo" | "omemo-legacy" => return "omemo-legacy".to_string(),
@@ -138,8 +174,15 @@ impl E2E {
         "omemo-legacy".to_string()
     }
 
-    /// Determine which method will handle this chat: `"pq"` | `"omemo"` | `"pgp"` | `"none"`.
+    /// Determine which method will handle this chat: `"pq"` | `"omemo"` | `"pgp"` | `"matrix_e2ee"` | `"none"`.
     pub fn method(&self, chat: &ChatRuntime) -> &'static str {
+        if self.is_matrix_account(chat) {
+            return if self.is_matrix_encrypted_room(chat) {
+                "matrix_e2ee"
+            } else {
+                "none"
+            };
+        }
         if self.policy(chat) == "off" {
             return "none";
         }
@@ -217,27 +260,33 @@ impl E2E {
         "omemo"
     }
 
+    /// Resolve the OMEMO version force/preference mode for `chat`:
+    /// `"omemo2"` | `"omemo-legacy"` | `"prefer-legacy"` | `""`.
+    pub(crate) fn omemo_force_mode(&self, chat: &ChatRuntime) -> &'static str {
+        if chat.row.encryption == "omemo2" {
+            "omemo2"
+        } else if matches!(chat.row.encryption.as_str(), "omemo" | "omemo-legacy") {
+            "omemo-legacy"
+        } else if self.preferred_protocol(chat) == "omemo-legacy" {
+            "prefer-legacy"
+        } else {
+            ""
+        }
+    }
+
     /// Resolve the concrete protocol that will actually be used for `chat`:
-    /// `"pq"` | `"omemo2"` | `"omemo-legacy"` | `"pgp"` | `"none"`.
+    /// `"pq"` | `"omemo2"` | `"omemo-legacy"` | `"pgp"` | `"matrix_e2ee"` | `"none"`.
     pub fn effective_protocol(&self, chat: &ChatRuntime) -> &'static str {
         match self.method(chat) {
             "none" => "none",
             "pgp" => "pgp",
             "pq" => "pq",
+            "matrix_e2ee" => "matrix_e2ee",
             _ => {
                 let Some(core) = self.core() else {
                     return "omemo2";
                 };
-                let pref = self.preferred_protocol(chat);
-                let force = if chat.row.encryption == "omemo2" {
-                    "omemo2"
-                } else if matches!(chat.row.encryption.as_str(), "omemo" | "omemo-legacy") {
-                    "omemo-legacy"
-                } else if pref == "omemo-legacy" {
-                    "prefer-legacy"
-                } else {
-                    ""
-                };
+                let force = self.omemo_force_mode(chat);
                 let recips: Vec<String> = if chat.row.chat_type == "groupchat" {
                     core.muc.encryption_recipients(chat)
                 } else {
@@ -255,6 +304,19 @@ impl E2E {
     }
 
     pub fn describe(&self, chat: &ChatRuntime) -> (String, String) {
+        if self.is_matrix_account(chat) {
+            return if self.is_matrix_encrypted_room(chat) {
+                (
+                    "matrix_e2ee".to_string(),
+                    tr("Encrypted with Matrix Megolm (E2EE)"),
+                )
+            } else {
+                (
+                    "plain".to_string(),
+                    tr("This Matrix room is not encrypted"),
+                )
+            };
+        }
         let meth = self.method(chat);
         if meth == "none" {
             return ("plain".into(), tr("Encryption is off for this chat"));
@@ -279,6 +341,10 @@ impl E2E {
         match meth {
             "pgp" => core.pgp.describe(chat),
             "pq" => core.pq.describe(chat),
+            "matrix_e2ee" => (
+                "matrix_e2ee".to_string(),
+                tr("Encrypted with Matrix Megolm (fail-closed)"),
+            ),
             _ => core.omemo.describe(chat),
         }
     }
@@ -314,9 +380,7 @@ impl E2E {
         };
         let meth = self.method(chat);
         let policy = self.policy(chat);
-        let has_payload = el.child("body", NS_CLIENT).is_some()
-            || el.child("reactions", ward_xmpp::stanzas::NS_REACTIONS).is_some()
-            || el.child("reply", ward_xmpp::stanzas::NS_REPLY).is_some();
+        let has_payload = el.all_children().into_iter().any(is_sce_content);
         if meth == "none" || !has_payload {
             return Ok((el.clone(), String::new()));
         }
@@ -341,7 +405,6 @@ impl E2E {
             .is_some_and(|a| a.option_str("encryption") == "pq");
         let allow_pq_fallback =
             matches!(chat.row.encryption.as_str(), "" | "default") && !acc_forced_pq;
-        let preferred = self.preferred_protocol(chat);
 
         if meth == "pq" {
             match core.pq.encrypt_stanza(session, chat, el).await {
@@ -365,15 +428,7 @@ impl E2E {
             }
         }
 
-        let force = if chat.row.encryption == "omemo2" {
-            "omemo2"
-        } else if matches!(chat.row.encryption.as_str(), "omemo" | "omemo-legacy") {
-            "omemo-legacy"
-        } else if preferred == "omemo-legacy" {
-            "prefer-legacy"
-        } else {
-            ""
-        };
+        let force = self.omemo_force_mode(chat);
         match core.omemo.encrypt_stanza(session, chat, el, force).await {
             Ok(res) => Ok(res),
             Err(CoreError::EncryptionBlocked(_)) if policy != "always" => {
@@ -410,6 +465,56 @@ impl E2E {
         let Some(core) = self.core() else {
             return String::new();
         };
+        if core
+            .accounts
+            .get(account_id)
+            .is_some_and(|a| a.row.protocol == Protocol::Matrix)
+        {
+            let mx = core.backends.get_matrix(account_id);
+            let online = mx.as_ref().is_some_and(|m| m.online());
+            let mut lines = vec![
+                "=== Ward Encryption Diagnostics ===".to_string(),
+                format!("Account: {own_jid} (Matrix)"),
+                format!("Status:  {}", if online { "online" } else { "offline" }),
+                String::new(),
+                "[Matrix E2EE (Olm v3 / Megolm v1)]".to_string(),
+            ];
+            if let Some(mx) = mx {
+                let d = mx.diagnostics().await;
+                lines.push(format!("  Homeserver:        {}", d.homeserver_url));
+                lines.push(format!("  Device ID:         {}", d.device_id));
+                lines.push(format!(
+                    "  Crypto account:    {}",
+                    if d.has_crypto_account { "yes" } else { "no" }
+                ));
+                lines.push(format!(
+                    "  Cross-signing:     {}",
+                    if d.cross_signing_ready { "ready" } else { "not set up" }
+                ));
+                lines.push(format!(
+                    "  Key backup ver:    {}",
+                    if d.backup_version.is_empty() {
+                        "none"
+                    } else {
+                        &d.backup_version
+                    }
+                ));
+                lines.push(format!("  Olm sessions:      {}", d.olm_sessions));
+                lines.push(format!("  Megolm inbound:    {}", d.megolm_inbound));
+                lines.push(format!("  Megolm outbound:   {}", d.megolm_outbound));
+            }
+            let errs = self.recent_errors(Some(account_id));
+            lines.push(String::new());
+            lines.push(format!("[Recent Encryption Errors ({})]", errs.len()));
+            if errs.is_empty() {
+                lines.push("  none".to_string());
+            } else {
+                for e in errs {
+                    lines.push(format!("  [{}] {}: {}", e.protocol, e.context, e.detail));
+                }
+            }
+            return lines.join("\n");
+        }
         let mut lines = vec![
             "=== Ward Encryption Diagnostics ===".to_string(),
             format!("Account: {own_jid}"),
@@ -528,5 +633,71 @@ impl E2E {
             }
         }
         lines.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ward_storage::WardPaths;
+
+    use crate::core::Core;
+
+    #[tokio::test]
+    async fn matrix_unencrypted_room_is_plain_never_blocked() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ward_e2e_mx_{}_{}",
+            std::process::id(),
+            ward_storage::util::random_id(6)
+        ));
+        let paths = WardPaths::resolve(Some("test_e2e_mx"));
+        let core = Core::new_in_memory(paths).unwrap();
+        let acc = core
+            .accounts
+            .add_matrix(
+                "@alice:matrix.org",
+                "https://matrix.org",
+                "DEV1",
+                None,
+                "none",
+                None,
+            )
+            .await
+            .unwrap();
+        let plain_room = core
+            .chats
+            .get_or_create(
+                acc.row.id,
+                "!plain:matrix.org",
+                "groupchat",
+                "Plain Room",
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(core.e2e.method(&plain_room), "none");
+        assert_eq!(core.e2e.preferred_protocol(&plain_room), "none");
+        assert_eq!(
+            core.e2e.describe(&plain_room),
+            (
+                "plain".to_string(),
+                "This Matrix room is not encrypted".to_string()
+            )
+        );
+
+        let mx = core.backends.matrix_session_for(acc.row.id);
+        mx.enable_room_encryption("!plain:matrix.org").await.unwrap();
+        let enc_room = core.chats.get(plain_room.row.id).unwrap();
+        assert_eq!(core.e2e.method(&enc_room), "matrix_e2ee");
+        assert_eq!(core.e2e.preferred_protocol(&enc_room), "matrix_e2ee");
+        assert_eq!(
+            core.e2e.describe(&enc_room),
+            (
+                "matrix_e2ee".to_string(),
+                "Encrypted with Matrix Megolm (E2EE)".to_string()
+            )
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -9,8 +9,8 @@ pub use ward_calls::{CallEndReason, CallInfo, CallState};
 pub use ward_storage::{
     AccountRow, AttachmentRow, CapsRow, ChatPreview, ChatRow, ContactRow, MamStateRow,
     MessageEditRow, MessageRow, NewAttachment, NewMessage, OccupantRow, OmemoDeviceRow,
-    PendingOpRow, PgpKeyRow, PqDeviceRow, ReactionRow, ReceiptRow, RequestRow, ScheduledRow,
-    SearchHit, message_status,
+    PendingOpRow, PgpKeyRow, PqDeviceRow, Protocol, ReactionRow, ReceiptRow, RequestRow,
+    ScheduledRow, SearchHit, message_status,
 };
 use ward_xmpp::stanzas::ParsedMessage;
 
@@ -48,6 +48,8 @@ pub enum CoreError {
     Registration { condition: String, message: String },
     #[error("MUC error ({condition}): {message}")]
     Muc { condition: String, message: String },
+    #[error("Matrix error: {0}")]
+    Matrix(#[from] ward_matrix::MatrixError),
     #[error("{0}")]
     Other(String),
 }
@@ -129,6 +131,13 @@ impl AccountRuntime {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let avatar = row
+            .options
+            .get("_avatar_path")
+            .and_then(|v| v.as_str())
+            .filter(|p| !p.is_empty() && std::path::Path::new(p).is_file())
+            .unwrap_or("")
+            .to_string();
         let state = if row.enabled {
             AccountState::Offline
         } else {
@@ -143,7 +152,7 @@ impl AccountRuntime {
             show,
             status,
             nickname,
-            avatar: String::new(),
+            avatar,
             is_admin: false,
             can_upload: false,
             upload_limit: 0,
@@ -161,6 +170,10 @@ impl AccountRuntime {
         } else {
             self.row.jid.clone()
         }
+    }
+
+    pub fn is_matrix(&self) -> bool {
+        self.row.protocol.is_matrix()
     }
 
     pub fn option(&self, key: &str) -> Value {
@@ -507,4 +520,31 @@ pub enum CoreEvent {
         account_id: i64,
         protocol: String,
     },
+    MatrixVerificationUpdated(MatrixVerificationEvent),
+    MatrixUnverifiedLoginChanged {
+        account_id: i64,
+        alert: Option<MatrixUnverifiedDeviceAlert>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct MatrixUnverifiedDeviceAlert {
+    pub account_id: i64,
+    pub user_id: String,
+    pub device_id: String,
+    pub display_name: String,
+    pub last_seen_ip: String,
+    pub last_seen_ts: i64,
+    pub total_unverified: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct MatrixVerificationEvent {
+    pub account_id: i64,
+    pub transaction_id: String,
+    pub user_id: String,
+    pub device_id: String,
+    pub phase: String,
+    pub emojis: Vec<(String, String)>,
+    pub decimals: Option<(u16, u16, u16)>,
 }

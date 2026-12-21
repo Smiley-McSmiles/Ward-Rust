@@ -8,8 +8,11 @@ use serde_json::json;
 use ward_storage::colors::{hex_color, hue_angle, initials, rgb};
 use ward_storage::db::{Database, DbHandle, MIGRATIONS, load_scheduled, save_scheduled};
 use ward_storage::models::{
-    CapsRow, ContactRow, MamStateRow, NewAttachment, NewMessage, OccupantRow, PgpKeyRow,
-    RequestRow, ScheduledRow, status as message_status,
+    CapsRow, ContactRow, MamStateRow, MatrixAccountDataRow, MatrixCryptoAccountRow,
+    MatrixDeviceRow, MatrixMegolmInboundRow, MatrixMegolmOutboundRow, MatrixOlmSessionRow,
+    MatrixPollVoteRow, MatrixReadReceiptRow, MatrixRoomRow, MatrixSpaceChildRow,
+    MatrixUtdEventRow, MatrixWidgetRow, NewAttachment, NewMessage, OccupantRow, PgpKeyRow,
+    Protocol, RequestRow, ScheduledRow, status as message_status,
 };
 use ward_storage::names::{
     contact_display_name, jid_display_name, own_display_name, reactor_display_name,
@@ -23,8 +26,9 @@ use ward_storage::search::{fts_expression, parse_search_query};
 use ward_storage::secrets::{SecretMode, SecretStore};
 use ward_storage::settings::Settings;
 use ward_storage::util::{
-    bare_jid, domain_part, first_line, human_size, localpart, random_resource, resource_part,
-    valid_bare_jid,
+    bare_jid, domain_part, first_line, human_size, localpart, matrix_server_name,
+    normalize_account_id, random_resource, resource_part, valid_account_id, valid_bare_jid,
+    valid_chat_id, valid_matrix_room_alias, valid_matrix_room_id, valid_matrix_user_id,
 };
 
 struct TempDir(PathBuf);
@@ -142,9 +146,9 @@ fn paths_xdg_ward_home_and_profile_resolution() {
 
 #[test]
 fn migrations_empty_and_upgraded_python_db() {
-    // 1. Fresh in-memory DB gets all 4 migrations
+    // 1. Fresh in-memory DB gets all 6 migrations
     let mem = Database::open_in_memory().unwrap();
-    assert_eq!(mem.schema_version().unwrap(), 4);
+    assert_eq!(mem.schema_version().unwrap(), 7);
     assert_eq!(mem.migrated_from, Some(0));
 
     // 2. Simulate an existing Python Ward v1 DB (uses `schema_version` table, PRAGMA user_version = 0),
@@ -182,24 +186,24 @@ fn migrations_empty_and_upgraded_python_db() {
         .unwrap();
     }
 
-    // Open with Ward-Rust: should back up to backups/ward.db.before-v4 and migrate 2..=4
+    // Open with Ward-Rust: should back up to backups/ward.db.before-v6 and migrate 2..=6
     {
         let db = Database::open(&db_path).unwrap();
         assert_eq!(db.migrated_from, Some(1));
-        assert_eq!(db.schema_version().unwrap(), 4);
-        assert!(tmp.path().join("backups/ward.db.before-v4").exists());
+        assert_eq!(db.schema_version().unwrap(), 7);
+        assert!(tmp.path().join("backups/ward.db.before-v7").exists());
         // Migration 2 should have deleted the empty OMEMO noise row
         assert!(db.get_message(1).unwrap().is_none());
         // Migration 4 should have created pq_store and pq_devices
         assert!(db.pq_list_devices(1, None).unwrap().is_empty());
     }
 
-    // Reopen when already at v4: should clean up pre-migration backup
+    // Reopen when already at v6: should clean up pre-migration backup
     {
         let db = Database::open(&db_path).unwrap();
         assert_eq!(db.migrated_from, None);
-        assert_eq!(db.schema_version().unwrap(), 4);
-        assert!(!tmp.path().join("backups/ward.db.before-v4").exists());
+        assert_eq!(db.schema_version().unwrap(), 7);
+        assert!(!tmp.path().join("backups/ward.db.before-v6").exists());
     }
 }
 
@@ -707,6 +711,11 @@ fn xep0392_colors_names_and_jid_helpers() {
         position: 0,
         options: json!({"nickname": "MeMyself"}),
         created_at: 0,
+        protocol: Protocol::Xmpp,
+        homeserver_url: String::new(),
+        matrix_device_id: String::new(),
+        sync_token: String::new(),
+        sliding_sync_pos: String::new(),
     };
     assert_eq!(own_display_name(Some(&acc)), "MeMyself");
     assert_eq!(jid_display_name(Some(&acc), None, "me@example.org"), "Note to self");
@@ -755,6 +764,7 @@ fn xep0392_colors_names_and_jid_helpers() {
         status: 0,
         error: String::new(),
         extra: json!({}),
+        thread_root_id: String::new(),
     };
     assert_eq!(sender_display_name(&chat, &msg, Some(&acc), None), "Carol");
     let occ = OccupantRow {
@@ -768,4 +778,636 @@ fn xep0392_colors_names_and_jid_helpers() {
         reactor_display_name(&chat, "occ1", Some(&acc), None, Some(&occ)),
         "Carol"
     );
+}
+
+#[test]
+fn upgrade_v1_1_6_xmpp_db_to_matrix_zero_data_loss() {
+    let tmp = TempDir::new("v116-upgrade");
+    let db_path = tmp.path().join("ward.db");
+
+    // 1. Build a realistic v1.1.6 (schema v4) XMPP database
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_version (version INTEGER NOT NULL, applied_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        for &(ver, sql) in &MIGRATIONS[..4] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_version (version, applied_at) VALUES (?1, 1000)",
+                [ver],
+            )
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", 4u32).unwrap();
+
+        conn.execute(
+            "INSERT INTO accounts (jid, resource, enabled, color, label, position, options, created_at) \
+             VALUES ('alice@example.org', 'ward.abc1', 1, '#3584e4', 'Personal', 0, '{\"nickname\":\"Alice\"}', 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO contacts (account_id, jid, name, subscription, in_roster) \
+             VALUES (1, 'bob@example.org', 'Bob', 'both', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chats (account_id, jid, type, name, open, last_activity, encryption) \
+             VALUES (1, 'bob@example.org', 'chat', 'Bob', 1, 2000, 'pq')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (chat_id, stanza_id, sender, sender_jid, direction, timestamp, body, kind, encryption, status, extra) \
+             VALUES (1, 'stz-1', 'Bob', 'bob@example.org', 0, 2000, 'Hello from v1.1.6', 'text', 'pq', 2, '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages_fts (rowid, text) VALUES (1, 'Hello from v1.1.6')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pq_devices (account_id, jid, device_id, label, trust, fingerprint, active, first_seen) \
+             VALUES (1, 'bob@example.org', 42, 'Phone', 'verified', 'FP42', 1, 1500)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 2. Open with new Database::open (applies migrations 0005..=0006)
+    let db = Database::open(&db_path).unwrap();
+    assert_eq!(db.migrated_from, Some(4));
+    assert_eq!(db.schema_version().unwrap(), 7);
+    assert!(tmp.path().join("backups/ward.db.before-v7").exists());
+
+    // 3. Verify zero data loss for existing XMPP rows
+    let xmpp_acc = db.get_account_by_jid("alice@example.org").unwrap().unwrap();
+    assert_eq!(xmpp_acc.protocol, Protocol::Xmpp);
+    assert_eq!(xmpp_acc.homeserver_url, "");
+    assert_eq!(xmpp_acc.matrix_device_id, "");
+    assert_eq!(xmpp_acc.sync_token, "");
+    assert_eq!(xmpp_acc.sliding_sync_pos, "");
+    assert_eq!(xmpp_acc.label, "Personal");
+
+    let contacts = db.list_contacts(Some(xmpp_acc.id)).unwrap();
+    assert_eq!(contacts.len(), 1);
+    assert_eq!(contacts[0].jid, "bob@example.org");
+
+    let chats = db.list_chats().unwrap();
+    assert_eq!(chats.len(), 1);
+    assert_eq!(chats[0].encryption, "pq");
+
+    let msg = db.get_message(1).unwrap().unwrap();
+    assert_eq!(msg.body, "Hello from v1.1.6");
+    assert_eq!(msg.thread_root_id, "");
+
+    let pq_devs = db.pq_list_devices(xmpp_acc.id, Some("bob@example.org")).unwrap();
+    assert_eq!(pq_devs.len(), 1);
+    assert_eq!(pq_devs[0].device_id, 42);
+
+    // 4. Add a Matrix account alongside the XMPP account and exercise Matrix tables
+    let mx_acc = db
+        .insert_matrix_account(
+            "@alice:matrix.org",
+            "https://matrix-client.matrix.org",
+            "WARDDEV1",
+            true,
+            "#2ec27e",
+            "Matrix",
+            1,
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(mx_acc.protocol, Protocol::Matrix);
+    assert_eq!(mx_acc.jid, "@alice:matrix.org");
+    assert_eq!(mx_acc.homeserver_url, "https://matrix-client.matrix.org");
+    assert_eq!(mx_acc.matrix_device_id, "WARDDEV1");
+
+    db.update_account_sync_tokens(mx_acc.id, "s123_456", "pos_9")
+        .unwrap();
+    let mx_reloaded = db.get_account_by_jid("@alice:matrix.org").unwrap().unwrap();
+    assert_eq!(mx_reloaded.sync_token, "s123_456");
+    assert_eq!(mx_reloaded.sliding_sync_pos, "pos_9");
+
+    let accounts = db.list_accounts().unwrap();
+    assert_eq!(accounts.len(), 2);
+    assert_eq!(accounts[0].protocol, Protocol::Xmpp);
+    assert_eq!(accounts[1].protocol, Protocol::Matrix);
+
+    db.upsert_matrix_room(&MatrixRoomRow {
+        account_id: mx_acc.id,
+        room_id: "!room1:matrix.org".into(),
+        canonical_alias: "#general:matrix.org".into(),
+        room_version: "10".into(),
+        room_type: String::new(),
+        is_direct: false,
+        prev_batch: "t1-prev".into(),
+        encrypted: true,
+        encryption_algo: "m.megolm.v1.aes-sha2".into(),
+        rotation_ms: 604_800_000,
+        rotation_msgs: 100,
+        join_rule: "invite".into(),
+        history_visibility: "shared".into(),
+        power_levels_json: "{}".into(),
+        tombstone_room_id: String::new(),
+        ..Default::default()
+    })
+    .unwrap();
+    let room = db
+        .get_matrix_room(mx_acc.id, "!room1:matrix.org")
+        .unwrap()
+        .unwrap();
+    assert!(room.encrypted);
+    assert_eq!(room.encryption_algo, "m.megolm.v1.aes-sha2");
+
+    db.upsert_matrix_space_child(&MatrixSpaceChildRow {
+        account_id: mx_acc.id,
+        space_id: "!space1:matrix.org".into(),
+        child_room_id: "!room1:matrix.org".into(),
+        order_key: "01".into(),
+        suggested: true,
+    })
+    .unwrap();
+    assert_eq!(
+        db.list_matrix_space_children(mx_acc.id, "!space1:matrix.org")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    db.upsert_matrix_crypto_account(&MatrixCryptoAccountRow {
+        account_id: mx_acc.id,
+        device_id: "WARDDEV1".into(),
+        olm_account_pickle: "pickle-acct".into(),
+        cross_signing_json: "{\"msk\":\"pub\"}".into(),
+        backup_version: "1".into(),
+        backup_key_b64: "AAAA".into(),
+        ssss_default_key_id: "key1".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        db.get_matrix_crypto_account(mx_acc.id)
+            .unwrap()
+            .unwrap()
+            .device_id,
+        "WARDDEV1"
+    );
+
+    db.upsert_matrix_device(&MatrixDeviceRow {
+        account_id: mx_acc.id,
+        user_id: "@bob:matrix.org".into(),
+        device_id: "BOBDEV1".into(),
+        display_name: "Bob Laptop".into(),
+        curve25519_key: "c25519".into(),
+        ed25519_key: "ed25519".into(),
+        trust: "verified".into(),
+        algorithms_json: "[\"m.olm.v1.curve25519-aes-sha2\"]".into(),
+        signatures_json: "{}".into(),
+        deleted: false,
+    })
+    .unwrap();
+    assert_eq!(
+        db.list_matrix_devices(mx_acc.id, "@bob:matrix.org")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    db.upsert_matrix_olm_session(&MatrixOlmSessionRow {
+        account_id: mx_acc.id,
+        sender_key: "c25519".into(),
+        session_id: "sess1".into(),
+        pickle: "olm-pickle".into(),
+        created_at: 1000,
+        last_used: 2000,
+    })
+    .unwrap();
+    assert_eq!(
+        db.list_matrix_olm_sessions(mx_acc.id, "c25519")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    db.upsert_matrix_megolm_inbound(&MatrixMegolmInboundRow {
+        account_id: mx_acc.id,
+        room_id: "!room1:matrix.org".into(),
+        sender_key: "c25519".into(),
+        session_id: "meg1".into(),
+        pickle: "meg-in".into(),
+        forwarding_chain_json: "[]".into(),
+        backed_up: false,
+    })
+    .unwrap();
+    assert_eq!(db.list_unbacked_up_megolm_inbound(mx_acc.id).unwrap().len(), 1);
+    db.mark_megolm_inbound_backed_up(mx_acc.id, "!room1:matrix.org", "c25519", "meg1")
+        .unwrap();
+    assert!(db.list_unbacked_up_megolm_inbound(mx_acc.id).unwrap().is_empty());
+
+    db.upsert_matrix_megolm_outbound(&MatrixMegolmOutboundRow {
+        account_id: mx_acc.id,
+        room_id: "!room1:matrix.org".into(),
+        session_id: "out1".into(),
+        pickle: "meg-out".into(),
+        created_at: 1000,
+        message_count: 1,
+        shared_devices_json: "{}".into(),
+    })
+    .unwrap();
+    assert!(
+        db.get_matrix_megolm_outbound(mx_acc.id, "!room1:matrix.org")
+            .unwrap()
+            .is_some()
+    );
+
+    db.upsert_matrix_account_data(&MatrixAccountDataRow {
+        account_id: mx_acc.id,
+        room_id: String::new(),
+        event_type: "m.direct".into(),
+        content_json: "{\"@bob:matrix.org\":[\"!dm:matrix.org\"]}".into(),
+    })
+    .unwrap();
+    assert!(
+        db.get_matrix_account_data(mx_acc.id, "", "m.direct")
+            .unwrap()
+            .is_some()
+    );
+
+    let mx_chat = db
+        .get_or_create_chat(mx_acc.id, "!room1:matrix.org", "groupchat", "General", true, false)
+        .unwrap();
+    db.insert_message(
+        &NewMessage {
+            chat_id: mx_chat.id,
+            stanza_id: Some("$ev_reply".into()),
+            sender: "@alice:matrix.org".into(),
+            sender_jid: "@alice:matrix.org".into(),
+            direction: 1,
+            timestamp: 3000,
+            body: "Thread reply".into(),
+            encryption: "matrix_e2ee".into(),
+            thread_root_id: "$ev_root".into(),
+            ..Default::default()
+        },
+        &[],
+        None,
+    )
+    .unwrap();
+    let thread_msgs = db.list_messages_in_thread(mx_chat.id, "$ev_root", 50).unwrap();
+    assert_eq!(thread_msgs.len(), 1);
+    assert_eq!(thread_msgs[0].thread_root_id, "$ev_root");
+}
+
+#[test]
+fn protocol_aware_id_validation() {
+    assert!(valid_account_id(Protocol::Xmpp, "alice@example.org"));
+    assert!(!valid_account_id(Protocol::Xmpp, "@alice:matrix.org"));
+
+    assert!(valid_account_id(Protocol::Matrix, "@alice:matrix.org"));
+    assert!(valid_account_id(Protocol::Matrix, "@alice:example.com:8448"));
+    assert!(valid_account_id(Protocol::Matrix, "@alice:[::1]:8448"));
+    assert!(!valid_account_id(Protocol::Matrix, "alice@example.org"));
+    assert!(!valid_account_id(Protocol::Matrix, "@:matrix.org"));
+    assert!(!valid_account_id(Protocol::Matrix, "@alice:"));
+
+    assert!(valid_matrix_user_id("@bob:hs.local"));
+    assert!(valid_matrix_room_id("!abcdef:matrix.org"));
+    assert!(valid_matrix_room_id("!v12roomidwithoutserver"));
+    assert!(!valid_matrix_room_id("!bad room:matrix.org"));
+    assert!(valid_matrix_room_alias("#ward:matrix.org"));
+    assert!(!valid_matrix_room_alias("#:matrix.org"));
+
+    assert!(valid_chat_id(Protocol::Matrix, "!room:matrix.org"));
+    assert!(valid_chat_id(Protocol::Matrix, "#alias:matrix.org"));
+    assert!(valid_chat_id(Protocol::Matrix, "@bob:matrix.org"));
+    assert!(!valid_chat_id(Protocol::Matrix, "not a valid id"));
+
+    assert_eq!(matrix_server_name("@alice:matrix.org:8448"), Some("matrix.org:8448"));
+    assert_eq!(matrix_server_name("!room:example.org"), Some("example.org"));
+    assert_eq!(normalize_account_id(Protocol::Xmpp, "Alice@Example.ORG/res"), "alice@example.org");
+    assert_eq!(normalize_account_id(Protocol::Matrix, " @alice:matrix.org "), "@alice:matrix.org");
+}
+
+#[test]
+fn matrix_settings_and_protocol_filtering() {
+    use ward_storage::schema::{
+        account_spec, account_specs_for_protocol, is_xmpp_only_account_option, spec,
+    };
+
+    for key in [
+        "matrix.sync_mode",
+        "matrix.encrypt_new_rooms",
+        "matrix.private_read_receipts",
+        "matrix.block_unverified",
+        "matrix.prefer_matrix_rtc",
+        "matrix.auto_backup",
+        "matrix.key_rotation_days",
+        "matrix.key_rotation_msgs",
+        "matrix.rtc_focus_override",
+    ] {
+        assert!(spec(key).is_some(), "missing global spec {key}");
+    }
+
+    for key in [
+        "sync_mode",
+        "encrypt_new_rooms",
+        "private_read_receipts",
+        "block_unverified",
+        "prefer_matrix_rtc",
+        "auto_backup",
+        "rtc_focus_override",
+        "device_name",
+        "oidc_account_mgmt_url",
+    ] {
+        assert!(account_spec(key).is_some(), "missing account spec {key}");
+    }
+
+    assert!(is_xmpp_only_account_option("host"));
+    assert!(is_xmpp_only_account_option("port"));
+    assert!(is_xmpp_only_account_option("tls"));
+    assert!(is_xmpp_only_account_option("resource"));
+    assert!(is_xmpp_only_account_option("priority"));
+    assert!(is_xmpp_only_account_option("allow_plain"));
+    assert!(is_xmpp_only_account_option("encryption"));
+    assert!(!is_xmpp_only_account_option("device_name"));
+    assert!(!is_xmpp_only_account_option("enabled"));
+
+    let mx_specs = account_specs_for_protocol("matrix");
+    assert!(mx_specs.iter().any(|s| s.key == "device_name"));
+    assert!(!mx_specs.iter().any(|s| s.key == "host"));
+    assert!(!mx_specs.iter().any(|s| s.key == "encryption"));
+
+    let xmpp_specs = account_specs_for_protocol("xmpp");
+    assert!(xmpp_specs.iter().any(|s| s.key == "host"));
+    assert!(!xmpp_specs.iter().any(|s| s.key == "device_name"));
+}
+
+#[test]
+fn matrix_and_xmpp_localpart_domain_part() {
+    use ward_storage::util::{domain_part, localpart};
+
+    assert_eq!(localpart("alice@example.org/Phone"), "alice");
+    assert_eq!(domain_part("Alice@Example.ORG/Phone"), "example.org");
+
+    assert_eq!(localpart("@smiley-mcsmiles:matrix.org"), "smiley-mcsmiles");
+    assert_eq!(domain_part("@smiley-mcsmiles:Matrix.ORG"), "matrix.org");
+
+    assert_eq!(localpart("#fedora:fedoraproject.org"), "fedora");
+    assert_eq!(domain_part("#fedora:FedoraProject.org"), "fedoraproject.org");
+
+    assert_eq!(localpart("!room123:hs.local:8448"), "room123");
+    assert_eq!(domain_part("!room123:HS.Local:8448"), "hs.local:8448");
+}
+
+#[test]
+fn matrix_reaction_events_crud_and_cascade() {
+    let db = Database::open_in_memory().unwrap();
+    let mx_acc = db
+        .insert_matrix_account(
+            "@alice:matrix.org",
+            "https://matrix-client.matrix.org",
+            "WARDDEV1",
+            true,
+            "#2ec27e",
+            "Matrix",
+            1,
+            &json!({}),
+        )
+        .unwrap();
+    let chat = db
+        .get_or_create_chat(mx_acc.id, "!room:matrix.org", "groupchat", "Room", true, false)
+        .unwrap();
+    let msg = db
+        .insert_message(
+            &NewMessage {
+                chat_id: chat.id,
+                stanza_id: Some("$msg1".into()),
+                sender: "@alice:matrix.org".into(),
+                sender_jid: "@alice:matrix.org".into(),
+                direction: 0,
+                timestamp: 1000,
+                body: "hello".into(),
+                ..Default::default()
+            },
+            &[],
+            Some("hello"),
+        )
+        .unwrap();
+
+    db.record_matrix_reaction_event(chat.id, msg.id, "$r1", "@alice:matrix.org", "😂", 1001)
+        .unwrap();
+    db.record_matrix_reaction_event(chat.id, msg.id, "$r2", "@alice:matrix.org", "👍", 1002)
+        .unwrap();
+
+    assert!(db.has_matrix_reaction_event(msg.id, "@alice:matrix.org", "😂").unwrap());
+    assert_eq!(
+        db.find_matrix_reaction_events(msg.id, "@alice:matrix.org", "😂").unwrap(),
+        vec!["$r1".to_string()]
+    );
+
+    let deleted = db.delete_matrix_reaction_event(chat.id, "$r1").unwrap();
+    assert_eq!(
+        deleted,
+        Some((msg.id, "@alice:matrix.org".to_string(), "😂".to_string()))
+    );
+    assert!(!db.has_matrix_reaction_event(msg.id, "@alice:matrix.org", "😂").unwrap());
+    assert!(db.has_matrix_reaction_event(msg.id, "@alice:matrix.org", "👍").unwrap());
+    assert_eq!(db.delete_matrix_reaction_event(chat.id, "$missing").unwrap(), None);
+
+    // Cascade delete when message is removed
+    db.connection()
+        .execute("DELETE FROM messages WHERE id = ?1", [msg.id])
+        .unwrap();
+    assert!(!db.has_matrix_reaction_event(msg.id, "@alice:matrix.org", "👍").unwrap());
+}
+
+#[test]
+fn matrix_parity_v7_crud_cascade_and_specs() {
+    // Settings specs added in v7
+    let show_state = schema::spec("chats.show_matrix_state_events").unwrap();
+    assert_eq!(show_state.default, json!(true));
+    let url_previews = schema::spec("chats.matrix_url_previews").unwrap();
+    assert_eq!(url_previews.default, json!(false));
+    let verified_only = schema::account_spec("matrix_verified_only").unwrap();
+    assert_eq!(verified_only.default, json!(false));
+
+    let db = Database::open_in_memory().unwrap();
+    assert_eq!(db.schema_version().unwrap(), 7);
+
+    let mx_acc = db
+        .insert_matrix_account(
+            "@alice:matrix.org",
+            "https://matrix-client.matrix.org",
+            "WARDDEV1",
+            true,
+            "#2ec27e",
+            "Matrix",
+            1,
+            &json!({}),
+        )
+        .unwrap();
+    let chat = db
+        .get_or_create_chat(mx_acc.id, "!room:matrix.org", "groupchat", "Room", true, false)
+        .unwrap();
+
+    // matrix_rooms new parity columns + setters
+    db.upsert_matrix_room(&MatrixRoomRow {
+        account_id: mx_acc.id,
+        room_id: "!room:matrix.org".into(),
+        pinned_event_ids_json: r#"["$p1"]"#.into(),
+        fully_read_event_id: "$r1".into(),
+        marked_unread: true,
+        guest_access: "can_join".into(),
+        server_acl_json: r#"{"allow":["*"]}"#.into(),
+        alt_aliases_json: r##"["#alt:matrix.org"]"##.into(),
+        predecessor_room_id: "!old:matrix.org".into(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let room = db
+        .get_matrix_room(mx_acc.id, "!room:matrix.org")
+        .unwrap()
+        .unwrap();
+    assert_eq!(room.pinned_event_ids_json, r#"["$p1"]"#);
+    assert_eq!(room.fully_read_event_id, "$r1");
+    assert!(room.marked_unread);
+    assert_eq!(room.guest_access, "can_join");
+    assert_eq!(room.server_acl_json, r#"{"allow":["*"]}"#);
+    assert_eq!(room.alt_aliases_json, r##"["#alt:matrix.org"]"##);
+    assert_eq!(room.predecessor_room_id, "!old:matrix.org");
+
+    db.set_matrix_room_pinned_events(mx_acc.id, "!room:matrix.org", r#"["$p1","$p2"]"#)
+        .unwrap();
+    db.set_matrix_room_fully_read(mx_acc.id, "!room:matrix.org", "$r2")
+        .unwrap();
+    db.set_matrix_room_marked_unread(mx_acc.id, "!room:matrix.org", false)
+        .unwrap();
+    let updated_room = db
+        .get_matrix_room(mx_acc.id, "!room:matrix.org")
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_room.pinned_event_ids_json, r#"["$p1","$p2"]"#);
+    assert_eq!(updated_room.fully_read_event_id, "$r2");
+    assert!(!updated_room.marked_unread);
+
+    // matrix_read_receipts CRUD
+    db.upsert_matrix_read_receipt(&MatrixReadReceiptRow {
+        chat_id: chat.id,
+        user_id: "@bob:matrix.org".into(),
+        thread_id: String::new(),
+        event_id: "$ev1".into(),
+        receipt_type: "m.read".into(),
+        timestamp: 2000,
+    })
+    .unwrap();
+    db.upsert_matrix_read_receipt(&MatrixReadReceiptRow {
+        chat_id: chat.id,
+        user_id: "@carol:matrix.org".into(),
+        thread_id: "$root1".into(),
+        event_id: "$ev1".into(),
+        receipt_type: "m.read.private".into(),
+        timestamp: 2001,
+    })
+    .unwrap();
+    assert_eq!(db.list_matrix_read_receipts(chat.id).unwrap().len(), 2);
+    assert_eq!(
+        db.list_matrix_read_receipts_for_event(chat.id, "$ev1")
+            .unwrap()
+            .len(),
+        2
+    );
+    db.delete_matrix_read_receipt(chat.id, "@carol:matrix.org", "$root1")
+        .unwrap();
+    assert_eq!(db.list_matrix_read_receipts(chat.id).unwrap().len(), 1);
+
+    // matrix_poll_votes CRUD
+    db.upsert_matrix_poll_vote(&MatrixPollVoteRow {
+        chat_id: chat.id,
+        poll_event_id: "$poll1".into(),
+        sender: "@bob:matrix.org".into(),
+        answers_json: r#"["opt1"]"#.into(),
+        timestamp: 3000,
+    })
+    .unwrap();
+    db.upsert_matrix_poll_vote(&MatrixPollVoteRow {
+        chat_id: chat.id,
+        poll_event_id: "$poll1".into(),
+        sender: "@bob:matrix.org".into(),
+        answers_json: r#"["opt2"]"#.into(),
+        timestamp: 3001,
+    })
+    .unwrap();
+    let votes = db.list_matrix_poll_votes(chat.id, "$poll1").unwrap();
+    assert_eq!(votes.len(), 1);
+    assert_eq!(votes[0].answers_json, r#"["opt2"]"#);
+
+    // matrix_utd_events CRUD
+    db.insert_matrix_utd_event(&MatrixUtdEventRow {
+        chat_id: chat.id,
+        event_id: "$utd1".into(),
+        session_id: "sess-1".into(),
+        sender_key: "key-1".into(),
+        raw_event_json: r#"{"type":"m.room.encrypted"}"#.into(),
+    })
+    .unwrap();
+    assert_eq!(
+        db.list_matrix_utd_events_by_session(chat.id, "sess-1")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(db.list_matrix_utd_events_for_chat(chat.id).unwrap().len(), 1);
+
+    // matrix_widgets CRUD
+    db.upsert_matrix_widget(&MatrixWidgetRow {
+        chat_id: chat.id,
+        state_key: "jitsi-1".into(),
+        widget_id: "jitsi-1".into(),
+        widget_type: "jitsi".into(),
+        name: "Video Call".into(),
+        url: "https://meet.example.org/room".into(),
+        creator: "@alice:matrix.org".into(),
+        raw_json: r#"{"type":"jitsi"}"#.into(),
+    })
+    .unwrap();
+    let widgets = db.list_matrix_widgets(chat.id).unwrap();
+    assert_eq!(widgets.len(), 1);
+    assert_eq!(widgets[0].name, "Video Call");
+
+    // Cascade delete when chat is removed
+    db.connection()
+        .execute("DELETE FROM chats WHERE id = ?1", [chat.id])
+        .unwrap();
+    assert!(db.list_matrix_read_receipts(chat.id).unwrap().is_empty());
+    assert!(db.list_matrix_poll_votes(chat.id, "$poll1").unwrap().is_empty());
+    assert!(db.list_matrix_utd_events_for_chat(chat.id).unwrap().is_empty());
+    assert!(db.list_matrix_widgets(chat.id).unwrap().is_empty());
+}
+
+#[test]
+fn matrix_initials_schema_options_and_search_links() {
+    // Strip leading @, #, ! and split on : for Matrix ID avatar initials (mirroring alice@example.org -> AE)
+    assert_eq!(initials("@alice:matrix.org"), "AM");
+    assert_eq!(initials("#fedora:fedoraproject.org"), "FF");
+    assert_eq!(initials("!room123:matrix.org"), "RM");
+    assert_eq!(initials("@alice"), "A");
+    assert_eq!(initials("#"), "?");
+
+    // Registered Matrix account & global settings specs
+    let hs = schema::account_spec("homeserver").expect("homeserver spec registered");
+    assert_eq!(hs.protocol, "matrix");
+    let dev_id = schema::account_spec("device_id").expect("device_id spec registered");
+    assert_eq!(dev_id.protocol, "matrix");
+    assert!(schema::spec("matrix_verified_only").is_some());
+
+    // has:link search matches matrix: URIs alongside http/https/xmpp
+    let q = parse_search_query("has:link");
+    let (sql, _) = ward_storage::search::build_search_sql(&q, None, 20);
+    assert!(sql.contains("matrix:%"));
 }

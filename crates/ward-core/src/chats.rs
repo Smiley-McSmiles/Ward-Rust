@@ -24,6 +24,7 @@ pub struct Chats {
     messages_by_id: RwLock<HashMap<i64, HashMap<i64, MessageView>>>,
     loaded_bounds: RwLock<HashMap<i64, (i64, i64)>>, // oldest (timestamp, id)
     has_more: RwLock<HashMap<i64, bool>>,
+    remote_exhausted: RwLock<HashSet<i64>>,
 }
 
 impl Chats {
@@ -36,6 +37,7 @@ impl Chats {
             messages_by_id: RwLock::new(HashMap::new()),
             loaded_bounds: RwLock::new(HashMap::new()),
             has_more: RwLock::new(HashMap::new()),
+            remote_exhausted: RwLock::new(HashSet::new()),
         }
     }
 
@@ -99,6 +101,16 @@ impl Chats {
                 {
                     rt.avatar = av;
                 }
+                if rt.avatar.is_empty()
+                    && let Some(av) = rt
+                        .row
+                        .options
+                        .get("_avatar_path")
+                        .and_then(|v| v.as_str())
+                        .filter(|p| !p.is_empty() && std::path::Path::new(p).is_file())
+                {
+                    rt.avatar = av.to_string();
+                }
             }
             key_map.insert(
                 (
@@ -128,6 +140,46 @@ impl Chats {
         self.get(id)
     }
 
+    pub fn find_matrix_room(&self, account_id: i64, room_id: &str) -> Option<ChatRuntime> {
+        self.find(account_id, room_id, "groupchat")
+            .or_else(|| self.find(account_id, room_id, "dm"))
+            .or_else(|| self.find(account_id, room_id, "chat"))
+    }
+
+    pub async fn set_chat_type(&self, chat_id: i64, new_type: &str) -> Result<()> {
+        let Some(existing) = self.get(chat_id) else {
+            return Ok(());
+        };
+        if existing.row.chat_type == new_type {
+            return Ok(());
+        }
+        let old_type = existing.row.chat_type.clone();
+        let aid = existing.row.account_id;
+        let jid = existing.row.jid.clone();
+        let nt = new_type.to_string();
+        self.db
+            .run(move |db| {
+                db.connection().execute(
+                    "UPDATE chats SET chat_type = ?1 WHERE id = ?2",
+                    (&nt, chat_id),
+                )?;
+                Ok(())
+            })
+            .await?;
+
+        {
+            let mut by_key = self.by_key.write().unwrap();
+            by_key.remove(&(aid, bare_jid(&jid), old_type));
+            by_key.insert((aid, bare_jid(&jid), new_type.to_string()), chat_id);
+        }
+        if let Some(updated) = self.update_runtime(chat_id, |c| {
+            c.row.chat_type = new_type.to_string();
+        }) {
+            self.emit(CoreEvent::ChatUpdated(updated.row));
+        }
+        Ok(())
+    }
+
     pub fn list(&self) -> Vec<ChatRuntime> {
         let mut v: Vec<_> = self.by_id.read().unwrap().values().cloned().collect();
         v.sort_by(|a, b| {
@@ -148,6 +200,15 @@ impl Chats {
     }
 
     pub fn is_saved_messages(&self, chat: &ChatRuntime) -> bool {
+        if chat
+            .row
+            .options
+            .get("saved_messages")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return true;
+        }
         if chat.row.chat_type != "chat" {
             return false;
         }
@@ -165,7 +226,15 @@ impl Chats {
         open: bool,
         is_request: bool,
     ) -> Result<ChatRuntime> {
-        let bare = bare_jid(jid);
+        let is_matrix = self
+            .core()
+            .and_then(|c| c.accounts.get(account_id))
+            .is_some_and(|a| a.row.protocol == ward_storage::models::Protocol::Matrix);
+        let bare = if is_matrix {
+            jid.trim().to_string()
+        } else {
+            bare_jid(jid)
+        };
         let is_saved = chat_type == "chat"
             && self
                 .core()
@@ -350,6 +419,14 @@ impl Chats {
 
     pub async fn set_encryption(&self, chat_id: i64, enc: &str) -> Result<()> {
         let mut chat = self.get(chat_id).ok_or(CoreError::ChatNotFound(chat_id))?;
+        if let Some(core) = self.core()
+            && core.e2e.is_matrix_encrypted_room(&chat)
+            && matches!(enc, "plain" | "off")
+        {
+            return Err(CoreError::EncryptionBlocked(
+                "Matrix room encryption is permanent and cannot be disabled".into(),
+            ));
+        }
         chat.row.encryption = enc.to_string();
         self.save(&chat.row).await?;
         if let Some(core) = self.core() {
@@ -405,6 +482,7 @@ impl Chats {
         self.messages_by_id.write().unwrap().remove(&chat_id);
         self.loaded_bounds.write().unwrap().remove(&chat_id);
         self.has_more.write().unwrap().remove(&chat_id);
+        self.remote_exhausted.write().unwrap().remove(&chat_id);
         if let Some(core) = self.core() {
             for p in removed_files {
                 core.files.forget(&p);
@@ -436,6 +514,7 @@ impl Chats {
             self.messages_by_id.write().unwrap().remove(&cid);
             self.loaded_bounds.write().unwrap().remove(&cid);
             self.has_more.write().unwrap().remove(&cid);
+            self.remote_exhausted.write().unwrap().remove(&cid);
         }
         self.emit(CoreEvent::UnreadChanged);
     }
@@ -475,8 +554,48 @@ impl Chats {
             .cloned()
     }
 
+    pub fn has_loaded_page(&self, chat_id: i64) -> bool {
+        self.has_more.read().unwrap().contains_key(&chat_id)
+    }
+
+    pub fn mark_remote_exhausted(&self, chat_id: i64) {
+        self.remote_exhausted.write().unwrap().insert(chat_id);
+    }
+
+    pub fn reset_remote_exhausted(&self, chat_id: i64) {
+        self.remote_exhausted.write().unwrap().remove(&chat_id);
+    }
+
     pub fn has_more_history(&self, chat_id: i64) -> bool {
-        *self.has_more.read().unwrap().get(&chat_id).unwrap_or(&true)
+        if *self.has_more.read().unwrap().get(&chat_id).unwrap_or(&true) {
+            return true;
+        }
+        if self.remote_exhausted.read().unwrap().contains(&chat_id) {
+            return false;
+        }
+        let Some(chat) = self.get(chat_id) else {
+            return false;
+        };
+        if chat
+            .row
+            .options
+            .get("history_complete")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        let Some(core) = self.core() else {
+            return false;
+        };
+        if let Some(mx) = core.backends.get_matrix(chat.row.account_id) {
+            return mx.online();
+        }
+        if let Some(sess) = core.sessions.get(chat.row.account_id) {
+            let archive = chat.is_group().then_some(chat.row.jid.as_str());
+            return sess.online() && core.history.supported(&sess, archive);
+        }
+        false
     }
 
     pub async fn load_page(&self, chat_id: i64, limit: usize) -> Result<Vec<MessageView>> {
@@ -831,4 +950,52 @@ pub fn aggregate_reactions(rows: &[ReactionRow], own_jid: &str) -> Vec<ReactionS
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use ward_storage::models::Protocol;
+
+    #[tokio::test]
+    async fn has_more_history_respects_local_page_remote_exhausted_and_history_complete() {
+        let paths = ward_storage::WardPaths::resolve(Some("test_chats_hist"));
+        let core = Core::new_in_memory(paths).unwrap();
+        let acc = core
+            .accounts
+            .add_matrix(
+                "@alice:matrix.org",
+                "https://matrix.org",
+                "DEV1",
+                None,
+                "none",
+                None,
+            )
+            .await
+            .unwrap();
+        let chat = core
+            .chats
+            .get_or_create(acc.row.id, "!room:matrix.org", "groupchat", "Room", true, false)
+            .await
+            .unwrap();
+        assert_eq!(acc.row.protocol, Protocol::Matrix);
+
+        // Load a page with 0 local rows (< limit): has_more[cid] is false, and offline Matrix
+        // backend means has_more_history is false.
+        let _ = core.chats.load_page(chat.row.id, 50).await.unwrap();
+        assert!(core.chats.has_loaded_page(chat.row.id));
+        assert!(!core.chats.has_more_history(chat.row.id));
+
+        // If marked remote_exhausted or history_complete, stays false.
+        core.chats.mark_remote_exhausted(chat.row.id);
+        assert!(!core.chats.has_more_history(chat.row.id));
+        core.chats.reset_remote_exhausted(chat.row.id);
+
+        core.chats
+            .set_option(chat.row.id, "history_complete", json!(true))
+            .await
+            .unwrap();
+        assert!(!core.chats.has_more_history(chat.row.id));
+    }
 }

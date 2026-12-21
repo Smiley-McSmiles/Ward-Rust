@@ -470,6 +470,9 @@ pub fn parse_file(fs: &Element) -> FileInfo {
                 }
         }
     }
+    if info.url.len() >= 9 && info.url[..9].eq_ignore_ascii_case("aesgcm://") {
+        info.encrypted = true;
+    }
 
     info
 }
@@ -1017,17 +1020,19 @@ pub fn is_sce_content(el: &Element) -> bool {
         (NS_CLIENT, "body" | "subject" | "thread")
             | (NS_CORRECT, "replace")
             | (NS_RETRACT, "retract")
+            | (NS_RETRACT_0, "retract")
+            | (NS_FASTEN, "apply-to")
             | (NS_REACTIONS, "reactions")
             | (NS_REPLY, "reply")
             | (NS_FALLBACK, "fallback")
             | (NS_OOB, "x")
             | (NS_SFS, "file-sharing")
-            | (NS_MARKDOWN | NS_MARKDOWN_ALT, "markdown")
-            | (NS_SILENT, "silent")
+            | (NS_MARKDOWN | NS_MARKDOWN_ALT, _)
+            | (NS_SILENT, _)
             | (NS_REFERENCE, "reference")
             | (NS_SPOILER, "spoiler")
             | (NS_CHATSTATES, "active" | "composing" | "paused" | "inactive" | "gone")
-            | (NS_MARKERS, "markable" | "displayed" | "received")
+            | (NS_MARKERS, "markable" | "displayed" | "received" | "acknowledged")
             | (NS_CONFERENCE, "x")
             | (NS_NICK, "nick")
     )

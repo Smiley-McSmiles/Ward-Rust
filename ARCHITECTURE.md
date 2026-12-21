@@ -52,7 +52,9 @@ Verified build environment:
 | `crates/ward-pq` | `ward_pq` | Post-quantum PQXDH (ML-KEM-1024 + X25519 + Ed25519) + SPQR ratchet (copied verbatim from `rust/ward_pq`) |
 | `crates/ward-omemo` | `ward-omemo` | From-scratch pure-Rust OMEMO 2 (XEP-0384), Legacy OMEMO (0.3), X3DH, Double Ratchet, XEdDSA, SCE (XEP-0420) |
 | `crates/ward-xmpp` | `ward-xmpp` | From-scratch async XMPP stream, DNS SRV/TLS/SASL, XML DOM, XEP-0198 SM, Carbons, MAM, MUC, PEP, Disco, HTTP Upload |
-| `crates/ward-storage` | `ward-storage` | Bundled SQLite + FTS5 repositories, schema migrations 1–4, XDG paths, JSON settings & schema defaults |
+| `crates/ward-matrix` | `ward-matrix` | Pure-Rust Matrix Client-Server (v1.1–v1.16, MSC4186/3861/3401), E2EE (`vodozemac` Olm/Megolm, Cross-Signing, SSSS, Key Backup, SAS/QR), VoIP v1, MatrixRTC/LiveKit, and Server Admin |
+| `crates/ward-matrix-jni` | `ward-matrix-jni` | Standalone JNI bridge crate (`cdylib`/`rlib`) exposing `ward-matrix` and SQLite E2EE persistence to Ward Android |
+| `crates/ward-storage` | `ward-storage` | Bundled SQLite + FTS5 repositories, schema migrations 1–4+, XDG paths, JSON settings & schema defaults |
 | `crates/ward-markup` | `ward-markup` | Markdown (`pulldown-cmark`), XEP-0393 Message Styling, emoji shortcodes, native LaTeX math parser & renderer |
 | `crates/ward-calls` | `ward-calls` | Jingle (XEP-0166/0167/0353), STUN/TURN (XEP-0215), SDP↔Jingle translation, `str0m` Sans-IO WebRTC engine |
 | `crates/ward-core` | `ward-core` | Headless core engine: accounts, sessions, roster, chats, MUC, E2E orchestrator (PQ/OMEMO/PGP), files, history, calls, notifications |
@@ -204,6 +206,8 @@ Verified build environment:
 | **Database** | `rusqlite` | `0.43` (`bundled`, `modern_sqlite`) | Bundled SQLite 3 + FTS5 (zero system `sqlite3` dep) |
 | **Crypto** | `aes-gcm`, `aes`, `cbc`, `x25519-dalek`, `ed25519-dalek`, `curve25519-dalek`, `ml-kem`, `hkdf`, `hmac`, `sha2`, `sha1`, `zeroize` | Aligned with `ward_pq` | PQXDH/SPQR, OMEMO 2, Legacy OMEMO 0.3, XEdDSA, AES-GCM file encryption, SCRAM |
 | **WebRTC** | `str0m` | `0.26.0` (`rust-crypto`) | Pure-Rust Sans-IO WebRTC (ICE, DTLS-SRTP, RTP, SDP) |
+| **Matrix E2EE / RTC** | `vodozemac`, `pbkdf2`, `bs58`, `tokio-tungstenite`, `prost` | `0.12` / `0.13` / `0.5` / `0.30` / `0.14` | Olm/Megolm E2EE, SSSS Recovery Keys, LiveKit SFU WebSocket & Protobuf |
+| **Android JNI** | `jni` | `0.21` | JNI bindings in `crates/ward-matrix-jni` for Ward Android |
 | **Desktop** | `oo7`, `zbus` | `0.7.3` / `6.6` (`tokio`) | Secret Service keyring, D-Bus Notifications, StatusNotifierItem tray, Portals |
 | **Media / QR** | `image`, `qrcode` | `0.25` / `0.15` | Image thumbnails/EXIF-free re-encode, QR code generation |
 | **CLI / Logging** | `clap`, `tracing`, `tracing-subscriber` | `4.6` / `0.1` / `0.3` | CLI parsing and structured logging |
@@ -232,8 +236,13 @@ Verified build environment:
    - RFC 5389/8489 STUN codec + XEP-0215 External Service Discovery.
    - Jingle (XEP-0166/0167/0176/0320/0353) XML ↔ SDP translation.
    - Async UDP/ICE transport loop driving `str0m::Rtc`.
-5. **`ward-core`**, **`ward-bridge`**, and **`ward-gtk`**:
-   - Complete application core, E2E policy engine, OpenPGP CLI wrapper, PQ session manager, JSON-RPC/MCP/AI bridge, and GTK4/Adwaita desktop UI.
+5. **`ward-matrix`** & **`ward-matrix-jni`**:
+   - Pure-Rust Matrix Client-Server API (`discovery`, `auth` with Password + OIDC/MAS SSO, `sync`, `rooms`, `messaging`, `media` with Authenticated Media, `admin` for Synapse Admin API & Conduwuit/Tuwunel `#admins:` rooms, `html` Matrix↔Markdown formatter).
+   - Full Matrix E2EE (`crypto/`): `olm`, `megolm`, `cross_signing`, `ssss` (Recovery Key), `backup` (encrypted Key Backup), `verification` (SAS emoji & QR), `canonical_json`, and `store` backed by `vodozemac`.
+   - Matrix Calls (`calls/`): `voip_v1` (1:1 calls) and `matrix_rtc` + `livekit_sfu` (MSC3401 MatrixRTC / LiveKit SFU over `tokio-tungstenite` + `prost`).
+   - `crates/ward-matrix-jni`: standalone JNI crate (`lib.rs`, `client.rs`, `sqlite_store.rs`) sharing `ward-matrix` with Ward Android.
+6. **`ward-core`**, **`ward-bridge`**, and **`ward-gtk`**:
+   - Complete dual-protocol (XMPP + Matrix) application core, E2E policy engine, OpenPGP CLI wrapper, PQ session manager, JSON-RPC/MCP/AI bridge, and GTK4/Adwaita desktop UI.
 
 ---
 
@@ -303,6 +312,10 @@ Phase 1 workers (`ward-storage`, `ward-markup`, `ward-xmpp`, `ward-omemo`, `ward
 ### 5.9 `ward-gtk`
 - Binary `ward` with full `clap` CLI parity (`--background`, `--quit`, `--check`, `--memory-report`, `--profile`, `--headless`, `--bridge`, `--systemd`, `--mcp`, `--api`, `--setup-agent`, `--debug`, `xmpp:` URIs).
 - GTK 4 + Libadwaita UI subscribing to `Core::subscribe()` on a background `tokio` runtime and dispatching UI mutations onto `glib::MainContext::default()`.
+
+### 5.10 `ward-matrix` & `ward-matrix-jni`
+- `crates/ward-matrix`: `MatrixClient` (`discovery`, `auth`, `sync`, `rooms`, `messaging`, `media`, `admin`, `html`), `crypto` (`olm`, `megolm`, `cross_signing`, `ssss`, `backup`, `verification`, `store`), and `calls` (`voip_v1`, `matrix_rtc`, `livekit_sfu`).
+- `crates/ward-matrix-jni`: `cdylib`/`rlib` JNI wrapper (`lib.rs`, `client.rs`, `sqlite_store.rs`) exposing `ward-matrix` and SQLite E2EE persistence to Ward Android.
 
 ---
 

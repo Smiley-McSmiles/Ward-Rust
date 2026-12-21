@@ -57,6 +57,7 @@ pub struct ChatState {
     pub pending_atts: Vec<AttachmentRow>,
     pub pending_sender: String,
     pub pending_is_admin: bool,
+    pub pending_thread_root_id: String,
     pub debounce_task: Option<JoinHandle<()>>,
     pub run_task: Option<JoinHandle<()>>,
     pub run_turn_id: u64,
@@ -80,6 +81,7 @@ impl ChatState {
             pending_atts: Vec::new(),
             pending_sender: String::new(),
             pending_is_admin: is_admin,
+            pending_thread_root_id: String::new(),
             debounce_task: None,
             run_task: None,
             run_turn_id: 0,
@@ -435,26 +437,114 @@ impl BridgeRunner {
         guard.entry(chat_id).or_insert_with(|| arc.clone()).clone()
     }
 
+    fn is_matrix_account(&self, account_id: i64) -> bool {
+        self.core
+            .accounts
+            .get(account_id)
+            .is_some_and(|a| a.row.protocol == ward_core::Protocol::Matrix)
+    }
+
+    pub fn select_account_for_admin(&self, admin_jid: &str) -> Option<ward_core::AccountRuntime> {
+        let accs = self.core.accounts.list();
+        if accs.is_empty() {
+            return None;
+        }
+        let want_proto = if admin_jid.trim().starts_with('@') {
+            ward_core::Protocol::Matrix
+        } else {
+            ward_core::Protocol::Xmpp
+        };
+        let is_online = |id: i64| -> bool {
+            self.core
+                .backends
+                .get(id)
+                .map(|b| b.online())
+                .unwrap_or_else(|| self.core.sessions.get(id).is_some_and(|s| s.online()))
+        };
+        accs.iter()
+            .find(|a| a.row.protocol == want_proto && is_online(a.row.id))
+            .or_else(|| {
+                accs.iter()
+                    .find(|a| a.row.protocol == want_proto && a.row.enabled)
+            })
+            .or_else(|| accs.iter().find(|a| a.row.protocol == want_proto))
+            .or_else(|| accs.first())
+            .cloned()
+    }
+
     async fn notify_admin(&self, text: &str) {
         let admin_jid = self.config.assigned_admin();
         if admin_jid.is_empty() {
             return;
         }
-        let accs = self.core.accounts.list();
-        let Some(acc) = accs.first() else {
+        let Some(acc) = self.select_account_for_admin(&admin_jid) else {
             return;
         };
-        let chat = match self.core.chats.find(acc.row.id, &admin_jid, "chat") {
-            Some(c) => c,
-            None => match self
+        let chat = if acc.row.protocol == ward_core::Protocol::Matrix {
+            let mut found = self
                 .core
                 .chats
-                .get_or_create(acc.row.id, &admin_jid, "chat", "", true, false)
-                .await
+                .find(acc.row.id, &admin_jid, "chat")
+                .or_else(|| self.core.chats.find(acc.row.id, &admin_jid, "groupchat"));
+            if found.is_none()
+                && let Ok(Some(ad)) = self
+                    .core
+                    .db
+                    .with_db(|db| db.get_matrix_account_data(acc.row.id, "", "m.direct"))
+                && let Ok(map) = serde_json::from_str::<Value>(&ad.content_json)
+                && let Some(rooms) = map.get(&admin_jid).and_then(|v| v.as_array())
             {
-                Ok(c) => c,
-                Err(_) => return,
-            },
+                for rid in rooms.iter().filter_map(|v| v.as_str()) {
+                    if let Some(c) = self
+                        .core
+                        .chats
+                        .find(acc.row.id, rid, "groupchat")
+                        .or_else(|| self.core.chats.find(acc.row.id, rid, "chat"))
+                    {
+                        found = Some(c);
+                        break;
+                    }
+                }
+            }
+            if let Some(c) = found {
+                c
+            } else if let Some(mx) = self.core.backends.get_matrix(acc.row.id)
+                && mx.online()
+                && let Ok(client) = mx.require_client()
+            {
+                let own_uid = mx.own_user_id().unwrap_or_else(|| acc.row.jid.clone());
+                match ward_matrix::rooms::create_dm(&client.http, &own_uid, &admin_jid, true).await
+                {
+                    Ok(room_id) => match mx.hydrate_room(&room_id).await {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    },
+                    Err(_) => return,
+                }
+            } else {
+                match self
+                    .core
+                    .chats
+                    .get_or_create(acc.row.id, &admin_jid, "chat", "", true, false)
+                    .await
+                {
+                    Ok(c) => c,
+                    Err(_) => return,
+                }
+            }
+        } else {
+            match self.core.chats.find(acc.row.id, &admin_jid, "chat") {
+                Some(c) => c,
+                None => match self
+                    .core
+                    .chats
+                    .get_or_create(acc.row.id, &admin_jid, "chat", "", true, false)
+                    .await
+                {
+                    Ok(c) => c,
+                    Err(_) => return,
+                },
+            }
         };
         let _ = self.core.messaging.send_text(&chat, text, None, false).await;
     }
@@ -553,8 +643,16 @@ impl BridgeRunner {
         if self.config.auto_accept_owners && self.config.is_admin(&sender_bare) {
             let core = self.core.clone();
             let pw = password.to_string();
+            let is_matrix = core
+                .accounts
+                .get(account_id)
+                .is_some_and(|a| a.row.protocol == ward_core::Protocol::Matrix);
             tokio::spawn(async move {
-                if let Some(sess) = core.sessions.get(account_id) {
+                if is_matrix {
+                    if let Some(mx) = core.backends.get_matrix(account_id) {
+                        let _ = mx.accept_room_invite(&room_bare).await;
+                    }
+                } else if let Some(sess) = core.sessions.get(account_id) {
                     let _ = core.muc.join(&sess, &room_bare, "", &pw, true).await;
                 }
             });
@@ -659,6 +757,28 @@ impl BridgeRunner {
             return format!("{verb} tool `{}`.", item.target);
         }
         if item.kind == "muc_invite" {
+            let is_matrix = self.is_matrix_account(item.account_id);
+            if is_matrix {
+                if approve {
+                    let Some(mx) = self
+                        .core
+                        .backends
+                        .get_matrix(item.account_id)
+                        .filter(|m| m.online())
+                    else {
+                        return format!("Account session offline for `{}`.", item.target);
+                    };
+                    let _ = mx.accept_room_invite(&item.target).await;
+                    return format!("Joined room `{}`.", item.target);
+                }
+                if let Some(mx) = self.core.backends.get_matrix(item.account_id)
+                    && mx.online()
+                {
+                    let _ = mx.decline_room_invite(&item.target).await;
+                }
+                let _ = self.core.requests.remove(item.account_id, &item.target).await;
+                return format!("Denied room invite to `{}`.", item.target);
+            }
             if approve {
                 let Some(sess) = self.core.sessions.get(item.account_id) else {
                     return format!("Account session offline for `{}`.", item.target);
@@ -692,6 +812,36 @@ impl BridgeRunner {
 
     // ------------------------------------------------------------------ incoming messages
 
+    pub fn message_mentions_bot(&self, chat: &ChatRuntime, body: &str) -> bool {
+        let lower = body.to_ascii_lowercase();
+        let mut needles: Vec<String> = Vec::new();
+        if !chat.our_nick.trim().is_empty() {
+            needles.push(chat.our_nick.trim().to_ascii_lowercase());
+        }
+        if let Some(acc) = self.core.accounts.get(chat.row.account_id) {
+            if acc.row.protocol == ward_core::Protocol::Matrix {
+                if !acc.row.jid.trim().is_empty() {
+                    let uid = acc.row.jid.trim().to_ascii_lowercase();
+                    if let Some(local) = uid.strip_prefix('@').and_then(|s| s.split(':').next())
+                        && !local.is_empty()
+                    {
+                        needles.push(local.to_string());
+                    }
+                    needles.push(uid);
+                }
+                if !acc.nickname.trim().is_empty() {
+                    needles.push(acc.nickname.trim().to_ascii_lowercase());
+                }
+            } else if !acc.nickname.trim().is_empty() {
+                needles.push(acc.nickname.trim().to_ascii_lowercase());
+            }
+        }
+        if needles.is_empty() {
+            return true;
+        }
+        needles.iter().any(|n| lower.contains(n))
+    }
+
     fn on_message_received(self: &Arc<Self>, row: MessageRow) {
         if row.direction != 0 || row.kind == "status" {
             return;
@@ -708,11 +858,11 @@ impl BridgeRunner {
         if !is_admin && !self.config.allow_guests {
             return;
         }
-        if chat.row.chat_type == "groupchat" && self.config.room_respond == "mention" {
-            let nick = chat.our_nick.to_ascii_lowercase();
-            if !nick.is_empty() && !row.body.to_ascii_lowercase().contains(&nick) {
-                return;
-            }
+        if chat.row.chat_type == "groupchat"
+            && self.config.room_respond == "mention"
+            && !self.message_mentions_bot(&chat, &row.body)
+        {
+            return;
         }
         let runner = self.clone();
         tokio::spawn(async move {
@@ -763,6 +913,9 @@ impl BridgeRunner {
             }
             st.pending_sender = sender.clone();
             st.pending_is_admin = is_admin;
+            if !msg.thread_root_id.is_empty() {
+                st.pending_thread_root_id = msg.thread_root_id.clone();
+            }
             !st.is_running()
         };
 
@@ -1266,37 +1419,119 @@ impl BridgeRunner {
                     } else {
                         String::new()
                     };
+                    let is_matrix = self.is_matrix_account(chat.row.account_id);
                     if !room.is_empty() {
-                        let Some(rchat) =
-                            self.core.chats.find(chat.row.account_id, &room, "groupchat")
-                        else {
-                            return self.send_command_reply(chat, format!("Room `{room}` not found.")).await;
-                        };
-                        let Some(sess) = self.core.sessions.get(chat.row.account_id) else {
-                            return self
-                                .send_command_reply(
-                                    chat,
-                                    format!("Cannot invite `{target_jid}`: account is offline."),
-                                )
-                                .await;
-                        };
-                        if !sess.online() {
-                            return self
-                                .send_command_reply(
-                                    chat,
-                                    format!("Cannot invite `{target_jid}`: account is offline."),
-                                )
-                                .await;
-                        }
-                        if let Err(e) = self
-                            .core
-                            .muc
-                            .invite(&sess, &rchat.row.jid, target_jid, "", false)
-                            .await
-                        {
-                            format!("Failed to invite `{target_jid}`: {e}")
+                        let rchat_opt = if is_matrix {
+                            self.core
+                                .chats
+                                .find_matrix_room(chat.row.account_id, &room)
                         } else {
-                            format!("Invited `{target_jid}` to `{room}`.")
+                            self.core
+                                .chats
+                                .find(chat.row.account_id, &room, "groupchat")
+                                .or_else(|| self.core.chats.find(chat.row.account_id, &room, "chat"))
+                        };
+                        let Some(rchat) = rchat_opt
+                        else {
+                            return self
+                                .send_command_reply(chat, format!("Room `{room}` not found."))
+                                .await;
+                        };
+                        if is_matrix {
+                            let Some(mx) = self
+                                .core
+                                .backends
+                                .get_matrix(chat.row.account_id)
+                                .filter(|m| m.online())
+                            else {
+                                return self
+                                    .send_command_reply(
+                                        chat,
+                                        format!(
+                                            "Cannot invite `{target_jid}`: Matrix account is offline."
+                                        ),
+                                    )
+                                    .await;
+                            };
+                            if let Err(e) = mx.invite_user(&rchat.row.jid, target_jid).await {
+                                format!("Failed to invite `{target_jid}`: {e}")
+                            } else {
+                                format!("Invited `{target_jid}` to `{room}`.")
+                            }
+                        } else {
+                            let Some(sess) = self.core.sessions.get(chat.row.account_id) else {
+                                return self
+                                    .send_command_reply(
+                                        chat,
+                                        format!("Cannot invite `{target_jid}`: account is offline."),
+                                    )
+                                    .await;
+                            };
+                            if !sess.online() {
+                                return self
+                                    .send_command_reply(
+                                        chat,
+                                        format!("Cannot invite `{target_jid}`: account is offline."),
+                                    )
+                                    .await;
+                            }
+                            if let Err(e) = self
+                                .core
+                                .muc
+                                .invite(&sess, &rchat.row.jid, target_jid, "", false)
+                                .await
+                            {
+                                format!("Failed to invite `{target_jid}`: {e}")
+                            } else {
+                                format!("Invited `{target_jid}` to `{room}`.")
+                            }
+                        }
+                    } else if is_matrix {
+                        let Some(mx) = self
+                            .core
+                            .backends
+                            .get_matrix(chat.row.account_id)
+                            .filter(|m| m.online())
+                        else {
+                            return self
+                                .send_command_reply(
+                                    chat,
+                                    format!(
+                                        "Cannot invite `{target_jid}`: Matrix account is offline."
+                                    ),
+                                )
+                                .await;
+                        };
+                        let Ok(client) = mx.require_client() else {
+                            return self
+                                .send_command_reply(
+                                    chat,
+                                    format!(
+                                        "Cannot invite `{target_jid}`: Matrix client unavailable."
+                                    ),
+                                )
+                                .await;
+                        };
+                        let own_uid = mx.own_user_id().unwrap_or_else(|| {
+                            self.core
+                                .accounts
+                                .get(chat.row.account_id)
+                                .map(|a| a.row.jid)
+                                .unwrap_or_default()
+                        });
+                        match ward_matrix::rooms::create_dm(
+                            &client.http,
+                            &own_uid,
+                            target_jid,
+                            true,
+                        )
+                        .await
+                        {
+                            Ok(room_id) => {
+                                let _ = mx.hydrate_room(&room_id).await;
+                                format!("Created Matrix DM `{room_id}` with `{target_jid}`.")
+                            }
+                            Err(e) => format!("Failed to create Matrix DM with `{target_jid}`: {e}"),
                         }
                     } else {
                         let Some(sess) = self.core.sessions.get(chat.row.account_id) else {
@@ -1327,7 +1562,24 @@ impl BridgeRunner {
             }
             "join" => {
                 let room = arg.split_whitespace().next().unwrap_or("");
-                if !room.contains('@') {
+                let is_matrix_room = room.starts_with('!') || room.starts_with('#');
+                if is_matrix_room || self.is_matrix_account(chat.row.account_id) {
+                    if !is_matrix_room {
+                        "Usage: `join <!room:server | #alias:server>`".to_string()
+                    } else if let Some(mx) = self
+                        .core
+                        .backends
+                        .get_matrix(chat.row.account_id)
+                        .filter(|m| m.online())
+                    {
+                        match mx.join_room_with_via(room, &[]).await {
+                            Ok((rid, _)) => format!("Joined `{rid}`."),
+                            Err(e) => format!("Failed to join `{room}`: {e}"),
+                        }
+                    } else {
+                        format!("Cannot join `{room}`: Matrix account is offline.")
+                    }
+                } else if !room.contains('@') {
                     "Usage: `join <room@conference.host>`".to_string()
                 } else if let Some(sess) = self.core.sessions.get(chat.row.account_id)
                     && sess.online()
@@ -1425,27 +1677,59 @@ impl BridgeRunner {
                 let st = st_arc.lock().await;
                 let running = st.is_running();
                 let queued = st.queued_count();
-                let pq = self.core.pq.available();
-                let omemo = self.core.omemo.available();
                 let q_part = if queued > 0 {
                     format!(" | Queued: {queued}")
                 } else {
                     String::new()
                 };
-                format!(
-                    "Harness: `{}` | {} | Thinking: `{}` | Running: {}{} | PQ: {} | OMEMO: {}",
-                    st.harness,
-                    Self::model_label(&st),
-                    if st.thinking.is_empty() {
-                        "default"
+                let is_matrix = self.is_matrix_account(chat.row.account_id);
+                if is_matrix {
+                    let mut encrypted = chat.row.encryption == "matrix_e2ee"
+                        || chat.encryption_state == "matrix_e2ee";
+                    if !encrypted
+                        && let Some(mx) = self.core.backends.get_matrix(chat.row.account_id)
+                    {
+                        encrypted = mx.is_room_encrypted(chat).await;
+                    }
+                    let enc_state = if !chat.encryption_state.is_empty() {
+                        chat.encryption_state.as_str()
+                    } else if encrypted {
+                        "matrix_e2ee"
                     } else {
-                        &st.thinking
-                    },
-                    if running { "yes" } else { "no" },
-                    q_part,
-                    if pq { "on" } else { "off" },
-                    if omemo { "on" } else { "off" }
-                )
+                        "unencrypted"
+                    };
+                    format!(
+                        "Harness: `{}` | {} | Thinking: `{}` | Running: {}{} | Megolm: {} ({})",
+                        st.harness,
+                        Self::model_label(&st),
+                        if st.thinking.is_empty() {
+                            "default"
+                        } else {
+                            &st.thinking
+                        },
+                        if running { "yes" } else { "no" },
+                        q_part,
+                        if encrypted { "on" } else { "off" },
+                        enc_state
+                    )
+                } else {
+                    let pq = self.core.pq.available();
+                    let omemo = self.core.omemo.available();
+                    format!(
+                        "Harness: `{}` | {} | Thinking: `{}` | Running: {}{} | PQ: {} | OMEMO: {}",
+                        st.harness,
+                        Self::model_label(&st),
+                        if st.thinking.is_empty() {
+                            "default"
+                        } else {
+                            &st.thinking
+                        },
+                        if running { "yes" } else { "no" },
+                        q_part,
+                        if pq { "on" } else { "off" },
+                        if omemo { "on" } else { "off" }
+                    )
+                }
             }
             _ => return String::new(),
         };
@@ -1471,22 +1755,81 @@ impl BridgeRunner {
                     _ => "status",
                 };
                 if parts.len() > 1 && parts[1].contains('@') {
-                    target = bare_jid(parts[1]);
+                    target = if parts[1].starts_with('@') {
+                        parts[1].trim().to_string()
+                    } else {
+                        bare_jid(parts[1])
+                    };
                 }
             } else if parts[0].contains('@') {
-                target = bare_jid(parts[0]);
+                target = if parts[0].starts_with('@') {
+                    parts[0].trim().to_string()
+                } else {
+                    bare_jid(parts[0])
+                };
             } else {
                 return "Usage: `keys [refresh / reset] [jid]`".to_string();
             }
         }
         if target.is_empty() {
+            let is_matrix = self.is_matrix_account(chat.row.account_id);
             if chat.row.chat_type == "chat" {
                 target = bare_jid(&chat.row.jid);
+            } else if is_matrix {
+                target = chat.row.jid.clone();
             } else {
                 return "Specify a JID in a room: `!keys refresh <jid>`".to_string();
             }
         }
 
+        let Some(acc) = self.core.accounts.get(chat.row.account_id) else {
+            return format!("Cannot manage keys for `{target}`: account not found.");
+        };
+        if acc.row.protocol == ward_core::Protocol::Matrix {
+            return match self.core.backends.get_matrix(chat.row.account_id) {
+                Some(mx) if mx.online() => {
+                    if sub == "refresh" {
+                        let mut user_ids = Vec::new();
+                        if target.starts_with('@') {
+                            user_ids.push(target.clone());
+                        } else if chat.row.jid.starts_with('!') {
+                            user_ids = mx
+                                .members_for_room(&chat.row.jid)
+                                .into_iter()
+                                .filter(|m| m.real_jid.starts_with('@'))
+                                .map(|m| m.real_jid)
+                                .collect();
+                        }
+                        if user_ids.is_empty()
+                            && let Some(own) = mx.own_user_id()
+                        {
+                            user_ids.push(own);
+                        }
+                        if let Ok(client) = mx.require_client()
+                            && let Some(crypto) = mx.crypto()
+                        {
+                            let guard = crypto.lock().await;
+                            if let Err(e) = guard.olm.query_device_keys(&client.http, &user_ids).await
+                            {
+                                return format!("Failed to refresh Matrix device keys: {e}");
+                            }
+                        }
+                    }
+                    let d = mx.diagnostics().await;
+                    format!(
+                        "Matrix E2EE for `{}`: device=`{}` cross_signing={} backup=`{}` olm={} megolm_in={} megolm_out={}",
+                        d.user_id,
+                        d.device_id,
+                        if d.cross_signing_ready { "ready" } else { "unset" },
+                        if d.backup_version.is_empty() { "none" } else { &d.backup_version },
+                        d.olm_sessions,
+                        d.megolm_inbound,
+                        d.megolm_outbound
+                    )
+                }
+                _ => format!("Cannot manage keys for `{target}`: Matrix account is offline."),
+            };
+        }
         let Some(sess) = self.core.sessions.get(chat.row.account_id) else {
             return format!("Cannot manage keys for `{target}`: account is offline.");
         };
@@ -1672,6 +2015,7 @@ impl BridgeRunner {
         }
         let texts = std::mem::take(&mut st.pending_texts);
         let raw_atts = std::mem::take(&mut st.pending_atts);
+        let thread_root_id = std::mem::take(&mut st.pending_thread_root_id);
         if texts.is_empty() && raw_atts.is_empty() {
             return;
         }
@@ -1821,7 +2165,20 @@ impl BridgeRunner {
                 .map(|c| cards::render_system(c, &sender_jid))
                 .unwrap_or_default();
             let card_name = card.as_ref().map(|c| c.name.as_str()).unwrap_or("");
+            let protocol = runner
+                .core
+                .accounts
+                .get(chat.row.account_id)
+                .map(|a| a.row.protocol.as_str())
+                .unwrap_or_else(|| {
+                    if chat.row.jid.starts_with('!') {
+                        "matrix"
+                    } else {
+                        "xmpp"
+                    }
+                });
             let prompt = build_prompt(
+                protocol,
                 chat.row.id,
                 &sender_jid,
                 &body,
@@ -1833,6 +2190,7 @@ impl BridgeRunner {
                 card_name,
                 &persona,
                 was_interrupted,
+                &thread_root_id,
             );
             let agent = if is_admin {
                 runner.config.admin_agent.clone()

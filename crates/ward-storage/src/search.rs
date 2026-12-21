@@ -244,7 +244,7 @@ pub fn build_search_sql(
 
     if q.has.contains("link") {
         sql.push(
-            "AND (m.body LIKE '%http://%' OR m.body LIKE '%https://%' OR m.body LIKE '%xmpp:%')"
+            "AND (m.body LIKE '%http://%' OR m.body LIKE '%https://%' OR m.body LIKE '%xmpp:%' OR m.body LIKE '%matrix:%')"
                 .to_string(),
         );
     }

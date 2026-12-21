@@ -158,20 +158,29 @@ fn prompt_line(prompt: &str) -> Result<String> {
     Ok(line.trim().to_string())
 }
 
-/// Configure an isolated agent XMPP account and `bridge.toml` from the command line.
+/// Configure an isolated agent XMPP or Matrix account and `bridge.toml` from the command line.
 pub async fn run_setup_agent(
     jid: &str,
     password_file: &str,
     owners: &[String],
     harness: &str,
     model: &str,
+    protocol: &str,
+    homeserver: &str,
 ) -> Result<i32> {
     let jid_val = if jid.trim().is_empty() {
-        prompt_line("Agent XMPP JID (e.g. bot@example.org): ")?
+        prompt_line("Agent ID (e.g. bot@example.org or @bot:matrix.org): ")?
     } else {
         jid.trim().to_string()
     };
-    if !jid_val.contains('@') {
+    let proto_norm = protocol.trim().to_ascii_lowercase();
+    let is_matrix = proto_norm == "matrix" || (proto_norm.is_empty() && jid_val.starts_with('@'));
+    if is_matrix {
+        if !(jid_val.starts_with('@') && jid_val.contains(':')) {
+            eprintln!("error: invalid Matrix ID (expected @user:server)");
+            return Ok(1);
+        }
+    } else if !jid_val.contains('@') {
         eprintln!("error: invalid JID");
         return Ok(1);
     }
@@ -190,7 +199,7 @@ pub async fn run_setup_agent(
         .collect();
     if owner_list.is_empty() {
         let raw = prompt_line(
-            "Owner JID(s) allowed to command this agent (comma-separated, optional): ",
+            "Owner JID / Matrix ID(s) allowed to command this agent (comma-separated, optional): ",
         )?;
         owner_list = raw
             .split(',')
@@ -200,7 +209,9 @@ pub async fn run_setup_agent(
     }
 
     let harness_val = if harness.trim().is_empty() {
-        let inp = prompt_line("Default harness [opencode/agy/claude/codex] (default: agy): ")?;
+        let inp = prompt_line(
+            "Default harness [opencode/agy/claude/codex/openclaw/hermes] (default: agy): ",
+        )?;
         if inp.is_empty() {
             "agy".to_string()
         } else {
@@ -215,9 +226,48 @@ pub async fn run_setup_agent(
     let data_dir_str = paths.data_dir.to_string_lossy().into_owned();
     let core = Core::new(paths)?;
     core.accounts.load().await?;
-    core.accounts
-        .add(&jid_val, Some(&password), "file", None)
+    if is_matrix {
+        let hs_url = if !homeserver.trim().is_empty() {
+            homeserver.trim().trim_end_matches('/').to_string()
+        } else {
+            let server_name = jid_val
+                .split_once(':')
+                .map(|(_, s)| s)
+                .ok_or_else(|| BridgeError::Other("Invalid Matrix ID: missing server".into()))?;
+            let disc_http = ward_matrix::http::MatrixHttp::new(&ward_matrix::MatrixConfig::default())?;
+            match ward_matrix::discovery::discover_server(&disc_http, server_name).await {
+                Ok(disc) => disc.homeserver_url.trim_end_matches('/').to_string(),
+                Err(_) => format!("https://{server_name}"),
+            }
+        };
+        let http = ward_matrix::http::MatrixHttp::new(&ward_matrix::MatrixConfig {
+            homeserver_url: hs_url.clone(),
+            ..Default::default()
+        })?;
+        let resp = ward_matrix::auth::login_password(
+            &http,
+            &jid_val,
+            &password,
+            None,
+            Some("Ward Bridge"),
+            false,
+        )
         .await?;
+        core.accounts
+            .add_matrix(
+                &resp.user_id,
+                &hs_url,
+                &resp.device_id,
+                Some(&resp.access_token),
+                "file",
+                None,
+            )
+            .await?;
+    } else {
+        core.accounts
+            .add(&jid_val, Some(&password), "file", None)
+            .await?;
+    }
     core.shutdown().await;
 
     let cfg_file = config_path();
@@ -362,9 +412,9 @@ pub fn install_systemd_service(
         .collect::<Vec<_>>()
         .join(" ");
     let desc = if profile.trim().is_empty() {
-        "Ward XMPP Bridge".to_string()
+        "Ward Messaging Bridge".to_string()
     } else {
-        format!("Ward XMPP Bridge ({})", profile.trim())
+        format!("Ward Messaging Bridge ({})", profile.trim())
     };
 
     let mut lines = vec![

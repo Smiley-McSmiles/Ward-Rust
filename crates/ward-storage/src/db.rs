@@ -1,4 +1,4 @@
-//! SQLite database layer (`rusqlite` bundled + WAL + FTS5) with schema migrations 1..4
+//! SQLite database layer (`rusqlite` bundled + WAL + FTS5) with schema migrations 1..7
 //! and typed repositories matching `ward/core/storage/db.py` and the core services.
 
 use std::collections::{HashMap, HashSet};
@@ -12,12 +12,17 @@ use tracing::info;
 
 use crate::models::{
     AccountRow, AttachmentRow, CapsRow, ChatPreview, ChatRow, ContactRow, MamStateRow,
-    MessageEditRow, MessageRow, NewAttachment, NewMessage, OccupantRow, OmemoDeviceRow,
-    PendingOpRow, PgpKeyRow, PqDeviceRow, ReactionRow, ReceiptRow, RequestRow, ScheduledRow,
-    SearchHit, status,
+    MatrixAccountDataRow, MatrixCryptoAccountRow, MatrixDeviceRow, MatrixMegolmInboundRow,
+    MatrixMegolmOutboundRow, MatrixOlmSessionRow, MatrixPollVoteRow, MatrixReadReceiptRow,
+    MatrixRoomRow, MatrixSpaceChildRow, MatrixUtdEventRow, MatrixWidgetRow, MessageEditRow,
+    MessageRow, NewAttachment, NewMessage, OccupantRow, OmemoDeviceRow, PendingOpRow, PgpKeyRow,
+    PqDeviceRow, Protocol, ReactionRow, ReceiptRow, RequestRow, ScheduledRow, SearchHit, status,
 };
 use crate::search::{SearchQuery, build_search_sql, parse_search_query};
-use crate::util::{bare_jid, now_ms, read_json_or_default, set_permissions, write_json_atomic};
+use crate::util::{
+    bare_jid, normalize_account_id, now_ms, read_json_or_default, set_permissions,
+    write_json_atomic,
+};
 use crate::{Result, StorageError};
 
 pub const MIGRATIONS: &[(u32, &str)] = &[
@@ -25,6 +30,9 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (2, include_str!("../migrations/0002_remove_empty_omemo_errors.sql")),
     (3, include_str!("../migrations/0003_indexes.sql")),
     (4, include_str!("../migrations/0004_pq.sql")),
+    (5, include_str!("../migrations/0005_matrix.sql")),
+    (6, include_str!("../migrations/0006_matrix_reactions.sql")),
+    (7, include_str!("../migrations/0007_matrix_parity.sql")),
 ];
 
 pub type RetentionResult = (usize, Vec<String>, Vec<(i64, i64)>);
@@ -33,7 +41,7 @@ pub fn latest_schema_version() -> u32 {
     MIGRATIONS.last().map(|&(v, _)| v).unwrap_or(0)
 }
 
-/// Handle to the SQLite database with WAL mode, foreign keys, and schema migrations 1..4.
+/// Handle to the SQLite database with WAL mode, foreign keys, and schema migrations 1..7.
 pub struct Database {
     conn: Connection,
     path: Option<PathBuf>,
@@ -347,10 +355,14 @@ impl Database {
     }
 
     pub fn get_account_by_jid(&self, jid: &str) -> Result<Option<AccountRow>> {
-        let b = bare_jid(jid);
+        let key = if jid.starts_with('@') {
+            normalize_account_id(Protocol::Matrix, jid)
+        } else {
+            bare_jid(jid)
+        };
         Ok(self
             .conn
-            .query_row("SELECT * FROM accounts WHERE jid = ?1", [&b], row_to_account)
+            .query_row("SELECT * FROM accounts WHERE jid = ?1", [&key], row_to_account)
             .optional()?)
     }
 
@@ -369,8 +381,8 @@ impl Database {
         let opts_json = serde_json::to_string(options)?;
         let created = now_ms();
         self.conn.execute(
-            "INSERT INTO accounts (jid, resource, enabled, color, label, position, options, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO accounts (jid, resource, enabled, color, label, position, options, created_at, protocol) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'xmpp')",
             params![
                 bare,
                 resource,
@@ -385,6 +397,69 @@ impl Database {
         let id = self.conn.last_insert_rowid();
         self.get_account(id)?
             .ok_or_else(|| StorageError::NotFound(format!("account {id} after insert")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_matrix_account(
+        &self,
+        mxid: &str,
+        homeserver_url: &str,
+        matrix_device_id: &str,
+        enabled: bool,
+        color: &str,
+        label: &str,
+        position: i64,
+        options: &Value,
+    ) -> Result<AccountRow> {
+        let norm = normalize_account_id(Protocol::Matrix, mxid);
+        let opts_json = serde_json::to_string(options)?;
+        let created = now_ms();
+        self.conn.execute(
+            "INSERT INTO accounts (jid, resource, enabled, color, label, position, options, created_at, \
+             protocol, homeserver_url, matrix_device_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'matrix', ?9, ?10)",
+            params![
+                norm,
+                matrix_device_id,
+                i32::from(enabled),
+                color,
+                label,
+                position,
+                opts_json,
+                created,
+                homeserver_url,
+                matrix_device_id,
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.get_account(id)?
+            .ok_or_else(|| StorageError::NotFound(format!("matrix account {id} after insert")))
+    }
+
+    pub fn update_account_sync_tokens(
+        &self,
+        account_id: i64,
+        sync_token: &str,
+        sliding_sync_pos: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE accounts SET sync_token = ?1, sliding_sync_pos = ?2 WHERE id = ?3",
+            params![sync_token, sliding_sync_pos, account_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_account_matrix_device(
+        &self,
+        account_id: i64,
+        homeserver_url: &str,
+        matrix_device_id: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE accounts SET homeserver_url = ?1, matrix_device_id = ?2, resource = ?2 WHERE id = ?3",
+            params![homeserver_url, matrix_device_id, account_id],
+        )?;
+        Ok(())
     }
 
     pub fn update_account(
@@ -682,8 +757,8 @@ impl Database {
             conn.execute(
                 "INSERT INTO messages (chat_id, stanza_id, origin_id, msg_id, sender, sender_jid, \
                  occupant_id, direction, timestamp, body, is_markdown, kind, encryption, sender_device, \
-                 trust_at_receipt, edited, retracted, reply_to, reply_to_jid, status, error, extra) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                 trust_at_receipt, edited, retracted, reply_to, reply_to_jid, status, error, extra, thread_root_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
                 params![
                     msg.chat_id,
                     msg.stanza_id,
@@ -707,6 +782,7 @@ impl Database {
                     msg.status,
                     msg.error,
                     extra_json,
+                    msg.thread_root_id,
                 ],
             )?;
             let mid = conn.last_insert_rowid();
@@ -1218,6 +1294,81 @@ impl Database {
             out.entry(rx.message_id).or_default().push(rx);
         }
         Ok(out)
+    }
+
+    pub fn record_matrix_reaction_event(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        reaction_event_id: &str,
+        sender: &str,
+        emoji: &str,
+        timestamp: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO matrix_reaction_events \
+             (chat_id, message_id, reaction_event_id, sender, emoji, timestamp) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![chat_id, message_id, reaction_event_id, sender, emoji, timestamp],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_matrix_reaction_events(
+        &self,
+        message_id: i64,
+        sender: &str,
+        emoji: &str,
+    ) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT reaction_event_id FROM matrix_reaction_events \
+             WHERE message_id = ?1 AND sender = ?2 AND emoji = ?3 \
+             ORDER BY timestamp",
+        )?;
+        let rows = stmt.query_map(params![message_id, sender, emoji], |r| r.get(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_matrix_reaction_event(
+        &self,
+        chat_id: i64,
+        reaction_event_id: &str,
+    ) -> Result<Option<(i64, String, String)>> {
+        let row: Option<(i64, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT message_id, sender, emoji FROM matrix_reaction_events \
+                 WHERE chat_id = ?1 AND reaction_event_id = ?2",
+                params![chat_id, reaction_event_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if row.is_some() {
+            self.conn.execute(
+                "DELETE FROM matrix_reaction_events WHERE chat_id = ?1 AND reaction_event_id = ?2",
+                params![chat_id, reaction_event_id],
+            )?;
+        }
+        Ok(row)
+    }
+
+    pub fn has_matrix_reaction_event(
+        &self,
+        message_id: i64,
+        sender: &str,
+        emoji: &str,
+    ) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM matrix_reaction_events \
+             WHERE message_id = ?1 AND sender = ?2 AND emoji = ?3",
+            params![message_id, sender, emoji],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     pub fn upsert_receipt(
@@ -2045,6 +2196,670 @@ impl Database {
     pub fn delete_requests_for_account(&self, account_id: i64) -> Result<bool> {
         self.kv_delete(&format!("requests:{account_id}"))
     }
+
+    // ------------------------------------------------------------------ matrix
+    pub fn list_messages_in_thread(
+        &self,
+        chat_id: i64,
+        thread_root_id: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM messages WHERE chat_id = ?1 AND (thread_root_id = ?2 OR stanza_id = ?2 OR msg_id = ?2) \
+             ORDER BY timestamp ASC, id ASC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![chat_id, thread_root_id, limit as i64], row_to_message)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn update_message_sent_ids(
+        &self,
+        message_id: i64,
+        stanza_id: &str,
+        encryption: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET stanza_id = ?1, msg_id = ?1, encryption = ?2 WHERE id = ?3",
+            params![stanza_id, encryption, message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_matrix_room(&self, room: &MatrixRoomRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO matrix_rooms (account_id, room_id, canonical_alias, room_version, room_type, \
+             is_direct, prev_batch, encrypted, encryption_algo, rotation_ms, rotation_msgs, join_rule, \
+             history_visibility, power_levels_json, tombstone_room_id, \
+             pinned_event_ids_json, fully_read_event_id, marked_unread, guest_access, \
+             server_acl_json, alt_aliases_json, predecessor_room_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22) \
+             ON CONFLICT(account_id, room_id) DO UPDATE SET \
+             canonical_alias = excluded.canonical_alias, \
+             room_version = excluded.room_version, \
+             room_type = excluded.room_type, \
+             is_direct = excluded.is_direct, \
+             prev_batch = CASE WHEN excluded.prev_batch != '' THEN excluded.prev_batch ELSE matrix_rooms.prev_batch END, \
+             encrypted = MAX(matrix_rooms.encrypted, excluded.encrypted), \
+             encryption_algo = CASE WHEN matrix_rooms.encrypted = 1 AND matrix_rooms.encryption_algo != '' THEN matrix_rooms.encryption_algo ELSE excluded.encryption_algo END, \
+             rotation_ms = excluded.rotation_ms, \
+             rotation_msgs = excluded.rotation_msgs, \
+             join_rule = excluded.join_rule, \
+             history_visibility = excluded.history_visibility, \
+             power_levels_json = excluded.power_levels_json, \
+             tombstone_room_id = excluded.tombstone_room_id, \
+             pinned_event_ids_json = excluded.pinned_event_ids_json, \
+             fully_read_event_id = excluded.fully_read_event_id, \
+             marked_unread = excluded.marked_unread, \
+             guest_access = excluded.guest_access, \
+             server_acl_json = excluded.server_acl_json, \
+             alt_aliases_json = excluded.alt_aliases_json, \
+             predecessor_room_id = excluded.predecessor_room_id",
+            params![
+                room.account_id,
+                room.room_id,
+                room.canonical_alias,
+                room.room_version,
+                room.room_type,
+                i32::from(room.is_direct),
+                room.prev_batch,
+                i32::from(room.encrypted),
+                room.encryption_algo,
+                room.rotation_ms,
+                room.rotation_msgs,
+                room.join_rule,
+                room.history_visibility,
+                room.power_levels_json,
+                room.tombstone_room_id,
+                room.pinned_event_ids_json,
+                room.fully_read_event_id,
+                i32::from(room.marked_unread),
+                room.guest_access,
+                room.server_acl_json,
+                room.alt_aliases_json,
+                room.predecessor_room_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_matrix_room(&self, account_id: i64, room_id: &str) -> Result<Option<MatrixRoomRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT * FROM matrix_rooms WHERE account_id = ?1 AND room_id = ?2",
+                params![account_id, room_id],
+                row_to_matrix_room,
+            )
+            .optional()?)
+    }
+
+    pub fn list_matrix_rooms(&self, account_id: i64) -> Result<Vec<MatrixRoomRow>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM matrix_rooms WHERE account_id = ?1 ORDER BY room_id")?;
+        let rows = stmt.query_map([account_id], row_to_matrix_room)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn delete_matrix_room(&self, account_id: i64, room_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM matrix_rooms WHERE account_id = ?1 AND room_id = ?2",
+            params![account_id, room_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_matrix_space_child(&self, child: &MatrixSpaceChildRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO matrix_space_children (account_id, space_id, child_room_id, order_key, suggested) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(account_id, space_id, child_room_id) DO UPDATE SET \
+             order_key = excluded.order_key, suggested = excluded.suggested",
+            params![
+                child.account_id,
+                child.space_id,
+                child.child_room_id,
+                child.order_key,
+                i32::from(child.suggested),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_matrix_space_children(
+        &self,
+        account_id: i64,
+        space_id: &str,
+    ) -> Result<Vec<MatrixSpaceChildRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM matrix_space_children WHERE account_id = ?1 AND space_id = ?2 \
+             ORDER BY order_key, child_room_id",
+        )?;
+        let rows = stmt.query_map(params![account_id, space_id], row_to_matrix_space_child)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn delete_matrix_space_children(&self, account_id: i64, space_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM matrix_space_children WHERE account_id = ?1 AND space_id = ?2",
+            params![account_id, space_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_matrix_crypto_account(
+        &self,
+        account_id: i64,
+    ) -> Result<Option<MatrixCryptoAccountRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT * FROM matrix_crypto_account WHERE account_id = ?1",
+                [account_id],
+                row_to_matrix_crypto_account,
+            )
+            .optional()?)
+    }
+
+    pub fn upsert_matrix_crypto_account(&self, row: &MatrixCryptoAccountRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO matrix_crypto_account (account_id, device_id, olm_account_pickle, \
+             cross_signing_json, backup_version, backup_key_b64, ssss_default_key_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(account_id) DO UPDATE SET \
+             device_id = excluded.device_id, \
+             olm_account_pickle = excluded.olm_account_pickle, \
+             cross_signing_json = excluded.cross_signing_json, \
+             backup_version = excluded.backup_version, \
+             backup_key_b64 = excluded.backup_key_b64, \
+             ssss_default_key_id = excluded.ssss_default_key_id",
+            params![
+                row.account_id,
+                row.device_id,
+                row.olm_account_pickle,
+                row.cross_signing_json,
+                row.backup_version,
+                row.backup_key_b64,
+                row.ssss_default_key_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_matrix_device(&self, row: &MatrixDeviceRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO matrix_devices (account_id, user_id, device_id, display_name, curve25519_key, \
+             ed25519_key, trust, algorithms_json, signatures_json, deleted) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+             ON CONFLICT(account_id, user_id, device_id) DO UPDATE SET \
+             display_name = excluded.display_name, \
+             curve25519_key = excluded.curve25519_key, \
+             ed25519_key = excluded.ed25519_key, \
+             trust = excluded.trust, \
+             algorithms_json = excluded.algorithms_json, \
+             signatures_json = excluded.signatures_json, \
+             deleted = excluded.deleted",
+            params![
+                row.account_id,
+                row.user_id,
+                row.device_id,
+                row.display_name,
+                row.curve25519_key,
+                row.ed25519_key,
+                row.trust,
+                row.algorithms_json,
+                row.signatures_json,
+                i32::from(row.deleted),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_matrix_device(
+        &self,
+        account_id: i64,
+        user_id: &str,
+        device_id: &str,
+    ) -> Result<Option<MatrixDeviceRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT * FROM matrix_devices WHERE account_id = ?1 AND user_id = ?2 AND device_id = ?3",
+                params![account_id, user_id, device_id],
+                row_to_matrix_device,
+            )
+            .optional()?)
+    }
+
+    pub fn list_matrix_devices(
+        &self,
+        account_id: i64,
+        user_id: &str,
+    ) -> Result<Vec<MatrixDeviceRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM matrix_devices WHERE account_id = ?1 AND user_id = ?2 AND deleted = 0 \
+             ORDER BY device_id",
+        )?;
+        let rows = stmt.query_map(params![account_id, user_id], row_to_matrix_device)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn mark_matrix_device_deleted(
+        &self,
+        account_id: i64,
+        user_id: &str,
+        device_id: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE matrix_devices SET deleted = 1 WHERE account_id = ?1 AND user_id = ?2 AND device_id = ?3",
+            params![account_id, user_id, device_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_matrix_olm_session(&self, row: &MatrixOlmSessionRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO matrix_olm_sessions (account_id, sender_key, session_id, pickle, created_at, last_used) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(account_id, sender_key, session_id) DO UPDATE SET \
+             pickle = excluded.pickle, last_used = excluded.last_used",
+            params![
+                row.account_id,
+                row.sender_key,
+                row.session_id,
+                row.pickle,
+                row.created_at,
+                row.last_used,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_matrix_olm_sessions(
+        &self,
+        account_id: i64,
+        sender_key: &str,
+    ) -> Result<Vec<MatrixOlmSessionRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM matrix_olm_sessions WHERE account_id = ?1 AND sender_key = ?2 \
+             ORDER BY last_used DESC",
+        )?;
+        let rows = stmt.query_map(params![account_id, sender_key], row_to_matrix_olm_session)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn upsert_matrix_megolm_inbound(&self, row: &MatrixMegolmInboundRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO matrix_megolm_inbound (account_id, room_id, sender_key, session_id, pickle, \
+             forwarding_chain_json, backed_up) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(account_id, room_id, sender_key, session_id) DO UPDATE SET \
+             pickle = excluded.pickle, \
+             forwarding_chain_json = excluded.forwarding_chain_json, \
+             backed_up = MAX(matrix_megolm_inbound.backed_up, excluded.backed_up)",
+            params![
+                row.account_id,
+                row.room_id,
+                row.sender_key,
+                row.session_id,
+                row.pickle,
+                row.forwarding_chain_json,
+                i32::from(row.backed_up),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_matrix_megolm_inbound(
+        &self,
+        account_id: i64,
+        room_id: &str,
+        sender_key: &str,
+        session_id: &str,
+    ) -> Result<Option<MatrixMegolmInboundRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT * FROM matrix_megolm_inbound \
+                 WHERE account_id = ?1 AND room_id = ?2 AND sender_key = ?3 AND session_id = ?4",
+                params![account_id, room_id, sender_key, session_id],
+                row_to_matrix_megolm_inbound,
+            )
+            .optional()?)
+    }
+
+    pub fn list_unbacked_up_megolm_inbound(
+        &self,
+        account_id: i64,
+    ) -> Result<Vec<MatrixMegolmInboundRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM matrix_megolm_inbound WHERE account_id = ?1 AND backed_up = 0",
+        )?;
+        let rows = stmt.query_map([account_id], row_to_matrix_megolm_inbound)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn mark_megolm_inbound_backed_up(
+        &self,
+        account_id: i64,
+        room_id: &str,
+        sender_key: &str,
+        session_id: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE matrix_megolm_inbound SET backed_up = 1 \
+             WHERE account_id = ?1 AND room_id = ?2 AND sender_key = ?3 AND session_id = ?4",
+            params![account_id, room_id, sender_key, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_matrix_megolm_outbound(&self, row: &MatrixMegolmOutboundRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO matrix_megolm_outbound (account_id, room_id, session_id, pickle, \
+             created_at, message_count, shared_devices_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(account_id, room_id) DO UPDATE SET \
+             session_id = excluded.session_id, \
+             pickle = excluded.pickle, \
+             created_at = excluded.created_at, \
+             message_count = excluded.message_count, \
+             shared_devices_json = excluded.shared_devices_json",
+            params![
+                row.account_id,
+                row.room_id,
+                row.session_id,
+                row.pickle,
+                row.created_at,
+                row.message_count,
+                row.shared_devices_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_matrix_megolm_outbound(
+        &self,
+        account_id: i64,
+        room_id: &str,
+    ) -> Result<Option<MatrixMegolmOutboundRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT * FROM matrix_megolm_outbound WHERE account_id = ?1 AND room_id = ?2",
+                params![account_id, room_id],
+                row_to_matrix_megolm_outbound,
+            )
+            .optional()?)
+    }
+
+    pub fn delete_matrix_megolm_outbound(&self, account_id: i64, room_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM matrix_megolm_outbound WHERE account_id = ?1 AND room_id = ?2",
+            params![account_id, room_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_matrix_account_data(&self, row: &MatrixAccountDataRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO matrix_account_data (account_id, room_id, event_type, content_json) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(account_id, room_id, event_type) DO UPDATE SET \
+             content_json = excluded.content_json",
+            params![row.account_id, row.room_id, row.event_type, row.content_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_matrix_account_data(
+        &self,
+        account_id: i64,
+        room_id: &str,
+        event_type: &str,
+    ) -> Result<Option<MatrixAccountDataRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT * FROM matrix_account_data WHERE account_id = ?1 AND room_id = ?2 AND event_type = ?3",
+                params![account_id, room_id, event_type],
+                row_to_matrix_account_data,
+            )
+            .optional()?)
+    }
+
+    pub fn set_matrix_room_pinned_events(
+        &self,
+        account_id: i64,
+        room_id: &str,
+        pinned_event_ids_json: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE matrix_rooms SET pinned_event_ids_json = ?3 \
+             WHERE account_id = ?1 AND room_id = ?2",
+            params![account_id, room_id, pinned_event_ids_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_matrix_room_fully_read(
+        &self,
+        account_id: i64,
+        room_id: &str,
+        fully_read_event_id: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE matrix_rooms SET fully_read_event_id = ?3 \
+             WHERE account_id = ?1 AND room_id = ?2",
+            params![account_id, room_id, fully_read_event_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_matrix_room_marked_unread(
+        &self,
+        account_id: i64,
+        room_id: &str,
+        marked_unread: bool,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE matrix_rooms SET marked_unread = ?3 \
+             WHERE account_id = ?1 AND room_id = ?2",
+            params![account_id, room_id, i32::from(marked_unread)],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_matrix_read_receipt(&self, receipt: &MatrixReadReceiptRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO matrix_read_receipts \
+             (chat_id, user_id, thread_id, event_id, receipt_type, timestamp) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(chat_id, user_id, thread_id) DO UPDATE SET \
+             event_id = excluded.event_id, \
+             receipt_type = excluded.receipt_type, \
+             timestamp = excluded.timestamp",
+            params![
+                receipt.chat_id,
+                receipt.user_id,
+                receipt.thread_id,
+                receipt.event_id,
+                receipt.receipt_type,
+                receipt.timestamp,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_matrix_read_receipts(&self, chat_id: i64) -> Result<Vec<MatrixReadReceiptRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM matrix_read_receipts WHERE chat_id = ?1 ORDER BY timestamp DESC",
+        )?;
+        let rows = stmt.query_map([chat_id], row_to_matrix_read_receipt)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn list_matrix_read_receipts_for_event(
+        &self,
+        chat_id: i64,
+        event_id: &str,
+    ) -> Result<Vec<MatrixReadReceiptRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM matrix_read_receipts WHERE chat_id = ?1 AND event_id = ?2 ORDER BY timestamp DESC",
+        )?;
+        let rows = stmt.query_map(params![chat_id, event_id], row_to_matrix_read_receipt)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn delete_matrix_read_receipt(
+        &self,
+        chat_id: i64,
+        user_id: &str,
+        thread_id: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM matrix_read_receipts WHERE chat_id = ?1 AND user_id = ?2 AND thread_id = ?3",
+            params![chat_id, user_id, thread_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_matrix_poll_vote(&self, vote: &MatrixPollVoteRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO matrix_poll_votes \
+             (chat_id, poll_event_id, sender, answers_json, timestamp) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(chat_id, poll_event_id, sender) DO UPDATE SET \
+             answers_json = excluded.answers_json, \
+             timestamp = excluded.timestamp",
+            params![
+                vote.chat_id,
+                vote.poll_event_id,
+                vote.sender,
+                vote.answers_json,
+                vote.timestamp,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_matrix_poll_votes(
+        &self,
+        chat_id: i64,
+        poll_event_id: &str,
+    ) -> Result<Vec<MatrixPollVoteRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM matrix_poll_votes WHERE chat_id = ?1 AND poll_event_id = ?2 ORDER BY timestamp",
+        )?;
+        let rows = stmt.query_map(params![chat_id, poll_event_id], row_to_matrix_poll_vote)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn delete_matrix_poll_votes(&self, chat_id: i64, poll_event_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM matrix_poll_votes WHERE chat_id = ?1 AND poll_event_id = ?2",
+            params![chat_id, poll_event_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_matrix_utd_event(&self, event: &MatrixUtdEventRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO matrix_utd_events \
+             (chat_id, event_id, session_id, sender_key, raw_event_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                event.chat_id,
+                event.event_id,
+                event.session_id,
+                event.sender_key,
+                event.raw_event_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_matrix_utd_events_by_session(
+        &self,
+        chat_id: i64,
+        session_id: &str,
+    ) -> Result<Vec<MatrixUtdEventRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM matrix_utd_events WHERE chat_id = ?1 AND session_id = ?2",
+        )?;
+        let rows = stmt.query_map(params![chat_id, session_id], row_to_matrix_utd_event)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn list_matrix_utd_events_for_chat(&self, chat_id: i64) -> Result<Vec<MatrixUtdEventRow>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM matrix_utd_events WHERE chat_id = ?1")?;
+        let rows = stmt.query_map([chat_id], row_to_matrix_utd_event)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn delete_matrix_utd_event(&self, chat_id: i64, event_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM matrix_utd_events WHERE chat_id = ?1 AND event_id = ?2",
+            params![chat_id, event_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_matrix_widget(&self, widget: &MatrixWidgetRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO matrix_widgets \
+             (chat_id, state_key, widget_id, widget_type, name, url, creator, raw_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT(chat_id, state_key) DO UPDATE SET \
+             widget_id = excluded.widget_id, \
+             widget_type = excluded.widget_type, \
+             name = excluded.name, \
+             url = excluded.url, \
+             creator = excluded.creator, \
+             raw_json = excluded.raw_json",
+            params![
+                widget.chat_id,
+                widget.state_key,
+                widget.widget_id,
+                widget.widget_type,
+                widget.name,
+                widget.url,
+                widget.creator,
+                widget.raw_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_matrix_widgets(&self, chat_id: i64) -> Result<Vec<MatrixWidgetRow>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM matrix_widgets WHERE chat_id = ?1 ORDER BY state_key")?;
+        let rows = stmt.query_map([chat_id], row_to_matrix_widget)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn delete_matrix_widget(&self, chat_id: i64, state_key: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM matrix_widgets WHERE chat_id = ?1 AND state_key = ?2",
+            params![chat_id, state_key],
+        )?;
+        Ok(())
+    }
 }
 
 /// Load scheduled messages from `scheduled.json`.
@@ -2060,12 +2875,14 @@ pub fn save_scheduled(path: &Path, items: &[ScheduledRow]) -> Result<()> {
     write_json_atomic(path, items, 0o600)
 }
 
-fn message_attachment_paths(conn: &Connection, message_id: i64) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT local_path, thumbnail FROM attachments WHERE message_id = ?1",
-    )?;
+fn collect_attachment_paths(
+    conn: &Connection,
+    sql: &str,
+    id: i64,
+) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(sql)?;
     let mut out = Vec::new();
-    let rows = stmt.query_map([message_id], |r| {
+    let rows = stmt.query_map([id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
     for r in rows {
@@ -2080,30 +2897,27 @@ fn message_attachment_paths(conn: &Connection, message_id: i64) -> Result<Vec<St
     Ok(out)
 }
 
+fn message_attachment_paths(conn: &Connection, message_id: i64) -> Result<Vec<String>> {
+    collect_attachment_paths(
+        conn,
+        "SELECT local_path, thumbnail FROM attachments WHERE message_id = ?1",
+        message_id,
+    )
+}
+
 fn chat_attachment_paths(conn: &Connection, chat_id: i64) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
+    collect_attachment_paths(
+        conn,
         "SELECT a.local_path, a.thumbnail FROM attachments a \
          JOIN messages m ON m.id = a.message_id WHERE m.chat_id = ?1",
-    )?;
-    let mut out = Vec::new();
-    let rows = stmt.query_map([chat_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })?;
-    for r in rows {
-        let (lp, th) = r?;
-        if !lp.is_empty() {
-            out.push(lp);
-        }
-        if !th.is_empty() {
-            out.push(th);
-        }
-    }
-    Ok(out)
+        chat_id,
+    )
 }
 
 fn row_to_account(r: &Row<'_>) -> rusqlite::Result<AccountRow> {
     let raw_opts: String = r.get("options")?;
     let options = serde_json::from_str(&raw_opts).unwrap_or_else(|_| Value::Object(Default::default()));
+    let proto_str: String = r.get("protocol").unwrap_or_else(|_| "xmpp".to_string());
     Ok(AccountRow {
         id: r.get("id")?,
         jid: r.get("jid")?,
@@ -2114,6 +2928,11 @@ fn row_to_account(r: &Row<'_>) -> rusqlite::Result<AccountRow> {
         position: r.get("position")?,
         options,
         created_at: r.get("created_at")?,
+        protocol: Protocol::from_db(&proto_str),
+        homeserver_url: r.get("homeserver_url").unwrap_or_default(),
+        matrix_device_id: r.get("matrix_device_id").unwrap_or_default(),
+        sync_token: r.get("sync_token").unwrap_or_default(),
+        sliding_sync_pos: r.get("sliding_sync_pos").unwrap_or_default(),
     })
 }
 
@@ -2191,6 +3010,7 @@ fn row_to_message(r: &Row<'_>) -> rusqlite::Result<MessageRow> {
         status: r.get("status")?,
         error: r.get("error")?,
         extra,
+        thread_root_id: r.get("thread_root_id").unwrap_or_default(),
     })
 }
 
@@ -2249,5 +3069,157 @@ fn row_to_pgp_key(r: &Row<'_>) -> rusqlite::Result<PgpKeyRow> {
         announced: r.get::<_, i64>("announced")? != 0,
         first_seen: r.get("first_seen")?,
         last_seen: r.get("last_seen")?,
+    })
+}
+
+fn row_to_matrix_room(r: &Row<'_>) -> rusqlite::Result<MatrixRoomRow> {
+    Ok(MatrixRoomRow {
+        account_id: r.get("account_id")?,
+        room_id: r.get("room_id")?,
+        canonical_alias: r.get("canonical_alias")?,
+        room_version: r.get("room_version")?,
+        room_type: r.get("room_type")?,
+        is_direct: r.get::<_, i64>("is_direct")? != 0,
+        prev_batch: r.get("prev_batch")?,
+        encrypted: r.get::<_, i64>("encrypted")? != 0,
+        encryption_algo: r.get("encryption_algo")?,
+        rotation_ms: r.get("rotation_ms")?,
+        rotation_msgs: r.get("rotation_msgs")?,
+        join_rule: r.get("join_rule")?,
+        history_visibility: r.get("history_visibility")?,
+        power_levels_json: r.get("power_levels_json")?,
+        tombstone_room_id: r.get("tombstone_room_id")?,
+        pinned_event_ids_json: r.get("pinned_event_ids_json")?,
+        fully_read_event_id: r.get("fully_read_event_id")?,
+        marked_unread: r.get::<_, i64>("marked_unread")? != 0,
+        guest_access: r.get("guest_access")?,
+        server_acl_json: r.get("server_acl_json")?,
+        alt_aliases_json: r.get("alt_aliases_json")?,
+        predecessor_room_id: r.get("predecessor_room_id")?,
+    })
+}
+
+fn row_to_matrix_space_child(r: &Row<'_>) -> rusqlite::Result<MatrixSpaceChildRow> {
+    Ok(MatrixSpaceChildRow {
+        account_id: r.get("account_id")?,
+        space_id: r.get("space_id")?,
+        child_room_id: r.get("child_room_id")?,
+        order_key: r.get("order_key")?,
+        suggested: r.get::<_, i64>("suggested")? != 0,
+    })
+}
+
+fn row_to_matrix_crypto_account(r: &Row<'_>) -> rusqlite::Result<MatrixCryptoAccountRow> {
+    Ok(MatrixCryptoAccountRow {
+        account_id: r.get("account_id")?,
+        device_id: r.get("device_id")?,
+        olm_account_pickle: r.get("olm_account_pickle")?,
+        cross_signing_json: r.get("cross_signing_json")?,
+        backup_version: r.get("backup_version")?,
+        backup_key_b64: r.get("backup_key_b64")?,
+        ssss_default_key_id: r.get("ssss_default_key_id")?,
+    })
+}
+
+fn row_to_matrix_device(r: &Row<'_>) -> rusqlite::Result<MatrixDeviceRow> {
+    Ok(MatrixDeviceRow {
+        account_id: r.get("account_id")?,
+        user_id: r.get("user_id")?,
+        device_id: r.get("device_id")?,
+        display_name: r.get("display_name")?,
+        curve25519_key: r.get("curve25519_key")?,
+        ed25519_key: r.get("ed25519_key")?,
+        trust: r.get("trust")?,
+        algorithms_json: r.get("algorithms_json")?,
+        signatures_json: r.get("signatures_json")?,
+        deleted: r.get::<_, i64>("deleted")? != 0,
+    })
+}
+
+fn row_to_matrix_olm_session(r: &Row<'_>) -> rusqlite::Result<MatrixOlmSessionRow> {
+    Ok(MatrixOlmSessionRow {
+        account_id: r.get("account_id")?,
+        sender_key: r.get("sender_key")?,
+        session_id: r.get("session_id")?,
+        pickle: r.get("pickle")?,
+        created_at: r.get("created_at")?,
+        last_used: r.get("last_used")?,
+    })
+}
+
+fn row_to_matrix_megolm_inbound(r: &Row<'_>) -> rusqlite::Result<MatrixMegolmInboundRow> {
+    Ok(MatrixMegolmInboundRow {
+        account_id: r.get("account_id")?,
+        room_id: r.get("room_id")?,
+        sender_key: r.get("sender_key")?,
+        session_id: r.get("session_id")?,
+        pickle: r.get("pickle")?,
+        forwarding_chain_json: r.get("forwarding_chain_json")?,
+        backed_up: r.get::<_, i64>("backed_up")? != 0,
+    })
+}
+
+fn row_to_matrix_megolm_outbound(r: &Row<'_>) -> rusqlite::Result<MatrixMegolmOutboundRow> {
+    Ok(MatrixMegolmOutboundRow {
+        account_id: r.get("account_id")?,
+        room_id: r.get("room_id")?,
+        session_id: r.get("session_id")?,
+        pickle: r.get("pickle")?,
+        created_at: r.get("created_at")?,
+        message_count: r.get("message_count")?,
+        shared_devices_json: r.get("shared_devices_json")?,
+    })
+}
+
+fn row_to_matrix_account_data(r: &Row<'_>) -> rusqlite::Result<MatrixAccountDataRow> {
+    Ok(MatrixAccountDataRow {
+        account_id: r.get("account_id")?,
+        room_id: r.get("room_id")?,
+        event_type: r.get("event_type")?,
+        content_json: r.get("content_json")?,
+    })
+}
+
+fn row_to_matrix_read_receipt(r: &Row<'_>) -> rusqlite::Result<MatrixReadReceiptRow> {
+    Ok(MatrixReadReceiptRow {
+        chat_id: r.get("chat_id")?,
+        user_id: r.get("user_id")?,
+        thread_id: r.get("thread_id")?,
+        event_id: r.get("event_id")?,
+        receipt_type: r.get("receipt_type")?,
+        timestamp: r.get("timestamp")?,
+    })
+}
+
+fn row_to_matrix_poll_vote(r: &Row<'_>) -> rusqlite::Result<MatrixPollVoteRow> {
+    Ok(MatrixPollVoteRow {
+        chat_id: r.get("chat_id")?,
+        poll_event_id: r.get("poll_event_id")?,
+        sender: r.get("sender")?,
+        answers_json: r.get("answers_json")?,
+        timestamp: r.get("timestamp")?,
+    })
+}
+
+fn row_to_matrix_utd_event(r: &Row<'_>) -> rusqlite::Result<MatrixUtdEventRow> {
+    Ok(MatrixUtdEventRow {
+        chat_id: r.get("chat_id")?,
+        event_id: r.get("event_id")?,
+        session_id: r.get("session_id")?,
+        sender_key: r.get("sender_key")?,
+        raw_event_json: r.get("raw_event_json")?,
+    })
+}
+
+fn row_to_matrix_widget(r: &Row<'_>) -> rusqlite::Result<MatrixWidgetRow> {
+    Ok(MatrixWidgetRow {
+        chat_id: r.get("chat_id")?,
+        state_key: r.get("state_key")?,
+        widget_id: r.get("widget_id")?,
+        widget_type: r.get("widget_type")?,
+        name: r.get("name")?,
+        url: r.get("url")?,
+        creator: r.get("creator")?,
+        raw_json: r.get("raw_json")?,
     })
 }

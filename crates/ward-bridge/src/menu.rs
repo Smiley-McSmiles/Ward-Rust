@@ -55,7 +55,7 @@ pub fn render_help(
             ),
             (
                 "`keys [refresh / reset]`".into(),
-                "Show, refresh, or reset PQ and OMEMO keys for this chat".into(),
+                "Show, refresh, or reset PQ, OMEMO, and Megolm keys for this chat".into(),
             ),
         ]);
     }

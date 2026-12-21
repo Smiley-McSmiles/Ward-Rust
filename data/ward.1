@@ -1,12 +1,12 @@
-.TH WARD 1 "December 2026" "Ward v1.1.6" "User Commands"
+.TH WARD 1 "December 2026" "Ward v1.2.0" "User Commands"
 .SH NAME
-ward \- native GTK 4 XMPP client, headless daemon, MCP server, and AI harness bridge
+ward \- native GTK 4 XMPP and Matrix client, headless daemon, MCP server, and AI harness bridge
 .SH SYNOPSIS
 .B ward
 [\fIOPTIONS\fR] [\fIURI\fR...]
 .br
 .B ward
-[\fB\-\-profile\fR \fINAME\fR] \fB\-\-setup\-agent\fR [\fB\-\-jid\fR \fIJID\fR] [\fB\-\-password\-file\fR \fIPATH\fR] [\fB\-\-owner\fR \fIJID\fR]... [\fB\-\-harness\fR \fINAME\fR] [\fB\-\-model\fR \fINAME\fR]
+[\fB\-\-profile\fR \fINAME\fR] \fB\-\-setup\-agent\fR [\fB\-\-protocol\fR \fIxmpp|matrix\fR] [\fB\-\-jid\fR \fIID\fR] [\fB\-\-homeserver\fR \fIURL\fR] [\fB\-\-password\-file\fR \fIPATH\fR] [\fB\-\-owner\fR \fIID\fR]... [\fB\-\-harness\fR \fINAME\fR] [\fB\-\-model\fR \fINAME\fR]
 .br
 .B ward
 [\fB\-\-profile\fR \fINAME\fR] \fB\-\-headless\fR [\fB\-\-bridge\fR] [\fB\-\-harness\fR \fINAME\fR] [\fB\-\-model\fR \fINAME\fR] [\fB\-\-workdir\fR \fIDIR\fR]
@@ -21,22 +21,29 @@ ward \- native GTK 4 XMPP client, headless daemon, MCP server, and AI harness br
 [\fB\-\-profile\fR \fINAME\fR] \fB\-\-api\fR \fIMETHOD\fR [\fIJSON\fR]
 .SH DESCRIPTION
 .B ward
-is a native Rust XMPP (Jabber) client for GTK 4 and libadwaita. Chats are end-to-end encrypted by default using
+is a native Rust XMPP (Jabber) and Matrix client for GTK 4 and libadwaita. XMPP chats are end-to-end encrypted by default using
 .B Ward PQ
 (\fIurn:ward:pq:0\fR, PQXDH + SPQR), with automatic fallback to OMEMO 2 (secondary) and legacy OMEMO 0.3 (tertiary)
 when a contact does not advertise PQ support. When a new contact or chat request uses OMEMO or OMEMO 2, Ward displays
-a pre-quantum encryption warning. OpenPGP is also supported via GnuPG.
+a pre-quantum encryption warning. OpenPGP is also supported via GnuPG. Matrix chats are end-to-end encrypted with
+.B Olm / Megolm
+(\fIvodozemac\fR), supporting Cross-Signing, SSSS Recovery Key and encrypted Key Backup, and SAS/QR device verification.
 .PP
 Running
 .B ward
 while a graphical instance is already running brings the existing window to the front. \fBxmpp:\fR URIs (RFC 5122)
-passed on the command line open the corresponding chat, group room, or invitation.
+and \fBmatrix:\fR / \fBhttps://matrix.to/\fR URIs passed on the command line open the corresponding chat, room, Space, or invitation.
 .PP
 In addition to the desktop UI,
 .B ward
-can run without GTK as a headless XMPP daemon (\fB\-\-headless\fR), expose a local Unix-socket JSON-RPC API
-(\fB\-\-api\fR) and stdio Model Context Protocol server (\fB\-\-mcp\fR), and bridge encrypted or plain XMPP chats to
+can run without GTK as a headless XMPP and Matrix daemon (\fB\-\-headless\fR), expose a local Unix-socket JSON-RPC API
+(\fB\-\-api\fR) and stdio Model Context Protocol server (\fB\-\-mcp\fR), and bridge encrypted or plain XMPP and Matrix chats to
 AI coding harnesses (\fB\-\-bridge\fR) under a sandboxed systemd service (\fB\-\-systemd\fR).
+.PP
+Desktop Matrix features include \fBGroups & Spaces\fR navigation, Threads, Polls, Pinned Messages, Power Levels and
+Server ACLs, Room Inspector, Matrix DevTools, Spoilers, Stickers, Locations, Link Previews, Authenticated Media,
+OIDC/MAS authentication with rotating refresh tokens, Matrix VoIP v1 & MatrixRTC group calls, and Matrix Server
+Administration (Synapse Admin API and Conduwuit/Tuwunel \fI#admins:\fR rooms).
 .SH OPTIONS
 .TP
 .BR \-b ", " \-\-background
@@ -46,7 +53,7 @@ Start the desktop client without showing a window and stay connected; used for l
 Quit the running desktop instance.
 .TP
 .B \-\-check
-Print available libraries and optional features (Ward PQ, OMEMO, OpenPGP, audio/video support) and exit.
+Print available libraries and optional features (Ward PQ, OMEMO, Megolm, OpenPGP, audio/video support) and exit.
 .TP
 .B \-\-memory\-report
 Print a memory breakdown of the running Ward instance.
@@ -60,8 +67,8 @@ Run Ward core and the local Unix-socket JSON-RPC API without GTK. Only one headl
 profile socket at a time (enforced via an exclusive \fI.lock\fR file).
 .TP
 .B \-\-bridge
-Enable the AI harness bridge in headless mode. Incoming direct messages and group messages are routed to the
-configured AI harness and replies are sent back over XMPP with full encryption.
+Enable the AI harness bridge in headless mode. Incoming direct messages and room/group messages are routed to the
+configured AI harness and replies are sent back over XMPP or Matrix with full encryption.
 .TP
 .B \-\-mcp
 Run the stdio MCP server (protocol \fI2024\-11\-05\fR) backed by the running Ward JSON-RPC Unix socket.
@@ -70,17 +77,23 @@ Run the stdio MCP server (protocol \fI2024\-11\-05\fR) backed by the running War
 Call a method on the running Ward JSON-RPC API over its Unix socket and print the JSON result to stdout.
 .TP
 .B \-\-setup\-agent
-Interactively (or non-interactively via flags) configure an agent XMPP account with file-backed credentials
+Interactively (or non-interactively via flags) configure an agent XMPP or Matrix account with file-backed credentials
 and write an initial \fIbridge.toml\fR (mode \fI0600\fR).
 .TP
-.BI \-\-jid " JID"
-Agent bare JID (for example \fIbot@example.org\fR) for \fB\-\-setup\-agent\fR.
+.BI \-\-protocol " xmpp|matrix"
+Account protocol for \fB\-\-setup\-agent\fR (\fIxmpp\fR or \fImatrix\fR; auto-detected from \fB\-\-jid\fR if omitted, e.g. \fI@bot:matrix.org\fR).
+.TP
+.BI \-\-jid " ID"
+Agent bare JID (for example \fIbot@example.org\fR) or Matrix user ID (for example \fI@bot:matrix.org\fR) for \fB\-\-setup\-agent\fR.
+.TP
+.BI \-\-homeserver " URL"
+Matrix homeserver base URL (for example \fIhttps://matrix.org\fR) for \fB\-\-setup\-agent\fR (auto-discovered via \fI.well\-known/matrix/client\fR if omitted).
 .TP
 .BI \-\-password\-file " PATH"
-File containing the agent XMPP account password for \fB\-\-setup\-agent\fR.
+File containing the agent account password for \fB\-\-setup\-agent\fR.
 .TP
-.BI \-\-owner " JID"
-Owner (admin) bare JID for \fB\-\-setup\-agent\fR. May be passed multiple times.
+.BI \-\-owner " ID"
+Owner (admin) bare JID or Matrix user ID (\fI@you:matrix.org\fR) for \fB\-\-setup\-agent\fR. May be passed multiple times.
 .TP
 .BI \-\-harness " NAME"
 Default AI harness for bridge mode or \fB\-\-setup\-agent\fR: \fIagy\fR (alias \fIantigravity\fR),
@@ -110,7 +123,7 @@ Print the version and exit.
 .BR \-h ", " \-\-help
 Show command-line usage summary and exit.
 .SH HEADLESS MODE AND LOCAL JSON API
-Headless mode runs the full XMPP engine (including Ward PQ, OMEMO 2, legacy OMEMO, OpenPGP, and HTTP file upload)
+Headless mode runs the full XMPP and Matrix engines (including Ward PQ, OMEMO 2, legacy OMEMO, Megolm, OpenPGP, and media upload)
 without requiring a display server or GTK.
 .PP
 Start a headless daemon for a dedicated profile:
@@ -123,30 +136,34 @@ ward \-\-profile bot \-\-headless
 .PP
 While running, Ward listens on a private Unix domain socket (\fI$XDG_RUNTIME_DIR/ward\-<profile>.sock\fR, or
 \fI<state_dir>/ward.sock\fR when \fBXDG_RUNTIME_DIR\fR is unset; override with \fBWARD_SOCKET\fR).
-Query or control the daemon from scripts using \fB\-\-api\fR:
+Query or control the daemon from scripts using \fB\-\-api\fR (target \fBjid\fR accepts XMPP JIDs as well as
+Matrix \fI@user:server\fR, \fI!room:server\fR, and \fI#alias:server\fR identifiers; \fBlist_chats\fR accepts optional
+\fBprotocol\fR and \fBaccount_id\fR filters, and \fBsend_message\fR accepts optional \fBthread_root_id\fR for Matrix threads):
 .PP
 .RS 4
 .EX
 ward \-\-profile bot \-\-api status
-ward \-\-profile bot \-\-api list_chats '{"limit": 20, "unread_only": true}'
-ward \-\-profile bot \-\-api get_messages '{"jid": "alex@example.org", "limit": 10}'
-ward \-\-profile bot \-\-api send_message '{"jid": "alex@example.org", "body": "Build finished."}'
+ward \-\-profile bot \-\-api list_chats '{"limit": 20, "unread_only": true, "protocol": "matrix"}'
+ward \-\-profile bot \-\-api get_messages '{"jid": "@alex:matrix.org", "account_id": 1, "limit": 10}'
+ward \-\-profile bot \-\-api send_message '{"jid": "!room:matrix.org", "body": "Build finished.", "thread_root_id": "$event_id"}'
 ward \-\-profile bot \-\-api send_file '{"jid": "alex@example.org", "path": "/tmp/report.png", "caption": "Plot"}'
+ward \-\-profile bot \-\-api join_room '{"room": "#fedora:fedoraproject.org"}'
+ward \-\-profile bot \-\-api resync_history '{"account_id": 1}'
 ward \-\-profile bot \-\-api wait_for_messages '{"timeout": 60}'
 .EE
 .RE
 .PP
-Supported JSON-RPC methods include \fBstatus\fR, \fBlist_chats\fR, \fBget_messages\fR, \fBsearch_messages\fR,
-\fBwait_for_messages\fR, \fBsend_message\fR, \fBsend_file\fR, \fBsend_reaction\fR, \fBmark_read\fR,
-\fBlist_requests\fR, \fBsend_invite\fR, \fBaccept_request\fR, \fBdecline_request\fR, and
-\fBrequest_tool_clearance\fR.
+Supported JSON-RPC methods include \fBstatus\fR, \fBresync_history\fR, \fBjoin_room\fR, \fBlist_chats\fR,
+\fBget_messages\fR, \fBsearch_messages\fR, \fBwait_for_messages\fR, \fBsend_message\fR, \fBsend_file\fR,
+\fBsend_reaction\fR, \fBmark_read\fR, \fBlist_requests\fR, \fBsend_invite\fR, \fBaccept_request\fR,
+\fBdecline_request\fR, and \fBrequest_tool_clearance\fR.
 .SH STDIO MCP SERVER
 \fBward \-\-mcp\fR speaks JSON-RPC 2.0 Model Context Protocol over stdin/stdout and proxies tool calls to the running
-Ward daemon socket. Exposed tools include \fBward_status\fR, \fBlist_chats\fR, \fBget_messages\fR,
-\fBsearch_messages\fR, \fBwait_for_messages\fR, \fBsend_message\fR, \fBsend_file\fR, \fBsend_reaction\fR,
-\fBmark_read\fR, \fBlist_requests\fR, \fBsend_invite\fR, \fBaccept_request\fR, \fBdecline_request\fR, and
-\fBrequest_tool_clearance\fR. Administrative tools (\fBsend_invite\fR, \fBaccept_request\fR, \fBdecline_request\fR)
-are gated to owner sessions when enforced by the bridge.
+Ward daemon socket. Exposed tools include \fBward_status\fR, \fBresync_history\fR, \fBjoin_room\fR, \fBlist_chats\fR,
+\fBget_messages\fR, \fBsearch_messages\fR, \fBwait_for_messages\fR, \fBsend_message\fR, \fBsend_file\fR,
+\fBsend_reaction\fR, \fBmark_read\fR, \fBlist_requests\fR, \fBsend_invite\fR, \fBaccept_request\fR,
+\fBdecline_request\fR, and \fBrequest_tool_clearance\fR. Administrative tools (\fBjoin_room\fR, \fBsend_invite\fR,
+\fBaccept_request\fR, \fBdecline_request\fR) are gated to owner sessions when enforced by the bridge.
 .SH AI HARNESS BRIDGE SETUP
 To run an AI coding harness behind an XMPP bot account without exposing your personal home directory, run the bot
 under a dedicated system user (\fIUID < 1000\fR, \fInologin\fR shell) and manage it with systemd.
@@ -161,7 +178,7 @@ Install your chosen harness binary into a shared directory such as \fI/usr/local
 execute it (for example \fBsudo install \-m 0755 ~/.local/bin/agy /usr/local/bin/agy\fR).
 .SS 2. Configure the Agent Account and bridge.toml
 Run \fB\-\-setup\-agent\fR as the system user from its home directory (changing directory avoids
-\fIPermissionDenied\fR if your personal home directory is \fI0700\fR):
+\fIPermissionDenied\fR if your personal home directory is \fI0700\fR). For XMPP:
 .PP
 .RS 4
 .EX
@@ -171,6 +188,22 @@ sudo bash \-c 'cd /var/lib/gemini && exec runuser \-u gemini \-\- \\
     \-\-jid bot@example.org \\
     \-\-password\-file /var/lib/gemini/bot.pass \\
     \-\-owner you@example.org \\
+    \-\-harness agy'
+.EE
+.RE
+.PP
+Or for a Matrix bot account:
+.PP
+.RS 4
+.EX
+sudo bash \-c 'cd /var/lib/gemini && exec runuser \-u gemini \-\- \\
+  env \-i HOME=/var/lib/gemini PATH=/usr/local/bin:/usr/bin:/bin \\
+  ward \-\-profile gemini\-bot \-\-setup\-agent \\
+    \-\-protocol matrix \\
+    \-\-jid @bot:matrix.org \\
+    \-\-homeserver https://matrix.org \\
+    \-\-password\-file /var/lib/gemini/bot.pass \\
+    \-\-owner @you:matrix.org \\
     \-\-harness agy'
 .EE
 .RE
@@ -343,7 +376,7 @@ and start fresh.
 (Owner only.) Deny a pending contact request, room invite, or tool clearance.
 .TP
 .B !keys
-(Owner only.) Display Ward PQ and OMEMO key fingerprints for verification.
+(Owner only.) Display Ward PQ, OMEMO, or Matrix Olm/Megolm key fingerprints for verification; \fB!keys refresh\fR refreshes device keys for the current chat or target.
 .SH GUEST ISOLATION AND STATE PATHS
 Each chat is assigned its own isolated working directory under \fB\-\-workdir\fR (for example
 \fI<workdir>/<sanitized\-chat\-jid>/\fR) so guests cannot inspect another chat's files. Owners and guests can be
@@ -376,7 +409,7 @@ Preferred GTK GSK renderer (\fIauto\fR, \fIgl\fR/\fIopengl\fR, \fIcairo\fR/\fIso
 Override password storage backend (\fIkeyring\fR, \fIfile\fR, or \fImemory\fR).
 .TP
 .B WARD_OFFLINE
-When set, open the client without connecting to XMPP servers.
+When set, open the client without connecting to XMPP or Matrix servers.
 .SH FILES
 .TP
 .I ~/.config/ward/settings.json
@@ -403,13 +436,16 @@ Downloaded attachments, thumbnails, and avatars.
 .SH EXAMPLES
 .TP
 .B ward xmpp:alex@example.org?message
-Open a direct chat with \fIalex@example.org\fR.
+Open a direct XMPP chat with \fIalex@example.org\fR.
+.TP
+.B ward matrix:r/fedora:fedoraproject.org
+Open or join the Matrix room \fI#fedora:fedoraproject.org\fR.
 .TP
 .B ward \-\-check
 Check native encryption and optional system capabilities on this machine.
 .TP
 .B ward \-\-profile bot \-\-headless \-\-bridge \-\-harness opencode \-\-workdir /var/lib/bot/workspaces
-Run an isolated headless XMPP bridge in the foreground.
+Run an isolated headless XMPP and Matrix bridge in the foreground.
 .SH SEE ALSO
 .BR gpg (1),
 .BR systemctl (1),

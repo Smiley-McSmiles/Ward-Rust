@@ -7,7 +7,6 @@ use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use tracing::warn;
 use ward_xmpp::Element;
 use ward_xmpp::pep::{self, PepItem};
 
@@ -156,9 +155,4 @@ pub fn whitelist_publish_options() -> Vec<(&'static str, Vec<String>)> {
         ("pubsub#send_last_published_item", vec!["never".to_string()]),
         ("pubsub#access_model", vec!["whitelist".to_string()]),
     ]
-}
-
-#[allow(dead_code)]
-fn _log_unused() {
-    warn!("");
 }

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
@@ -134,6 +134,45 @@ pub enum MediaEvent {
     Closed,
 }
 
+/// Protocol-neutral frame transform hook for end-to-end media encryption (e.g. SFrame for MatrixRTC).
+///
+/// Implementations transform outbound encoded media payloads before RTP packetization
+/// (`encrypt_frame`) and inbound depayloaded payloads after SRTP/RTP reception (`decrypt_frame`).
+pub trait FrameTransform: Send + Sync + 'static {
+    /// Transform an outbound encoded frame payload (e.g. SFrame encrypt).
+    /// Returning `Ok(None)` drops the frame without sending; `Ok(Some(bytes))` sends `bytes`.
+    fn encrypt_frame(
+        &self,
+        kind: MediaTrackKind,
+        mid: &str,
+        timestamp_us: u64,
+        plaintext: &[u8],
+    ) -> Result<Option<Vec<u8>>>;
+
+    /// Transform an inbound depayloaded frame payload (e.g. SFrame decrypt).
+    /// Returning `Ok(None)` drops the frame (e.g. missing key / unverified); `Ok(Some(bytes))` forwards `bytes`.
+    fn decrypt_frame(
+        &self,
+        kind: MediaTrackKind,
+        mid: &str,
+        timestamp_us: u64,
+        ciphertext: &[u8],
+    ) -> Result<Option<Vec<u8>>>;
+}
+
+/// Options for [`MediaSession::renegotiate_sdp`].
+#[derive(Debug, Clone, Default)]
+pub struct RenegotiationOptions {
+    /// Whether to perform an ICE restart (`sdp.ice_restart(true)`).
+    pub ice_restart: bool,
+    /// Optional new audio send/recv state (`Some(true)` = `SendRecv`, `Some(false)` = `RecvOnly`).
+    pub audio: Option<bool>,
+    /// Optional new video state (`Some(true)` = add/enable video, `Some(false)` = disable send).
+    pub video: Option<bool>,
+    /// Optional receive-video preference when toggling video (`true` => `SendRecv`/`RecvOnly`, `false` => `SendOnly`/`Inactive`).
+    pub receive_video: Option<bool>,
+}
+
 /// Configuration for [`MediaSession`].
 #[derive(Debug, Clone)]
 pub struct MediaConfig {
@@ -174,6 +213,10 @@ enum MediaCommand {
         answer_sdp: String,
         reply: oneshot::Sender<Result<()>>,
     },
+    RenegotiateSdp {
+        options: RenegotiationOptions,
+        reply: oneshot::Sender<Result<String>>,
+    },
     AddRemoteCandidate {
         candidate_sdp: String,
         reply: oneshot::Sender<Result<()>>,
@@ -194,10 +237,13 @@ struct SharedState {
     muted: Arc<AtomicBool>,
     camera_enabled: AtomicBool,
     screen_sharing: AtomicBool,
+    audio_negotiated: AtomicBool,
+    video_negotiated: AtomicBool,
     mic_gain_bits: Arc<AtomicU32>,
     speaker_gain_bits: Arc<AtomicU32>,
     received_audio: AtomicU64,
     received_video: AtomicU64,
+    frame_transform: RwLock<Option<Arc<dyn FrameTransform>>>,
 }
 
 /// Pure-Rust WebRTC media session wrapping `str0m::Rtc` over an async `tokio::net::UdpSocket`.
@@ -295,10 +341,13 @@ impl MediaSession {
             muted: Arc::new(AtomicBool::new(false)),
             camera_enabled: AtomicBool::new(config.video),
             screen_sharing: AtomicBool::new(false),
+            audio_negotiated: AtomicBool::new(config.audio),
+            video_negotiated: AtomicBool::new(config.video),
             mic_gain_bits: Arc::new(AtomicU32::new(config.mic_gain.max(0.0).to_bits())),
             speaker_gain_bits: Arc::new(AtomicU32::new(config.speaker_gain.max(0.0).to_bits())),
             received_audio: AtomicU64::new(0),
             received_video: AtomicU64::new(0),
+            frame_transform: RwLock::new(None),
         });
 
         let driver = MediaDriver {
@@ -398,9 +447,48 @@ impl MediaSession {
             .map_err(|_| CallError::Media("media driver dropped".into()))?
     }
 
+    /// Protocol-neutral alias for [`Self::create_offer`], creating an initial SDP offer.
+    pub async fn create_sdp_offer(&self) -> Result<String> {
+        self.create_offer().await
+    }
+
+    /// Protocol-neutral alias for [`Self::accept_offer`], accepting a remote SDP offer and returning an SDP answer.
+    pub async fn accept_sdp_offer_create_answer(&self, offer_sdp: &str) -> Result<String> {
+        self.accept_offer(offer_sdp).await
+    }
+
+    /// Protocol-neutral alias for [`Self::set_answer`], applying a remote SDP answer to the pending offer.
+    pub async fn apply_sdp_answer(&self, answer_sdp: &str) -> Result<()> {
+        self.set_answer(answer_sdp).await
+    }
+
+    /// Protocol-neutral alias for [`Self::add_remote_candidate`], adding a trickled remote ICE candidate.
+    pub async fn add_remote_ice_candidate(&self, candidate_sdp: &str) -> Result<()> {
+        self.add_remote_candidate(candidate_sdp).await
+    }
+
+    /// Create a renegotiation SDP offer (e.g. ICE restart or mid-call audio/video track changes).
+    pub async fn renegotiate_sdp(&self, options: RenegotiationOptions) -> Result<String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(MediaCommand::RenegotiateSdp { options, reply: tx })
+            .await
+            .map_err(|_| CallError::Media("media session closed".into()))?;
+        rx.await
+            .map_err(|_| CallError::Media("media driver dropped".into()))?
+    }
+
+    /// Install or replace the per-frame E2EE transform hook (e.g. SFrame for MatrixRTC).
+    /// Passing `None` clears the transform and reverts to plaintext RTP/SRTP payloads.
+    pub fn set_frame_transform(&self, transform: Option<Arc<dyn FrameTransform>>) {
+        if let Ok(mut guard) = self.shared.frame_transform.write() {
+            *guard = transform;
+        }
+    }
+
     /// Send an encoded audio frame (no-op if muted or audio track is absent).
     pub async fn send_audio_frame(&self, timestamp_us: u64, data: Vec<u8>) -> Result<()> {
-        if self.is_muted() || !self.config.audio {
+        if self.is_muted() || !self.shared.audio_negotiated.load(Ordering::Relaxed) {
             return Ok(());
         }
         self.send_frame(MediaTrackKind::Audio, timestamp_us, data).await
@@ -408,7 +496,7 @@ impl MediaSession {
 
     /// Send an encoded video frame (no-op if camera is disabled or video track is absent).
     pub async fn send_video_frame(&self, timestamp_us: u64, data: Vec<u8>) -> Result<()> {
-        if !self.is_camera_enabled() || !self.config.video {
+        if !self.is_camera_enabled() || !self.shared.video_negotiated.load(Ordering::Relaxed) {
             return Ok(());
         }
         self.send_frame(MediaTrackKind::Video, timestamp_us, data).await
@@ -496,7 +584,7 @@ impl MediaSession {
     }
 
     pub fn set_screen(&self, enabled: bool) -> Result<()> {
-        if !self.config.video {
+        if !self.shared.video_negotiated.load(Ordering::Relaxed) {
             return Err(CallError::Media("Screen sharing requires a video call".into()));
         }
         self.shared.screen_sharing.store(enabled, Ordering::Relaxed);
@@ -668,6 +756,10 @@ impl MediaDriver {
                 let res = self.do_set_answer(&answer_sdp);
                 let _ = reply.send(res);
             }
+            MediaCommand::RenegotiateSdp { options, reply } => {
+                let res = self.do_renegotiate_sdp(options);
+                let _ = reply.send(res);
+            }
             MediaCommand::AddRemoteCandidate {
                 candidate_sdp,
                 reply,
@@ -766,6 +858,64 @@ impl MediaDriver {
         Ok(())
     }
 
+    fn do_renegotiate_sdp(&mut self, options: RenegotiationOptions) -> Result<String> {
+        let mut sdp = self.rtc.sdp_api();
+        if options.ice_restart {
+            sdp.ice_restart(true);
+        }
+        if let Some(audio_enabled) = options.audio {
+            if audio_enabled {
+                if let Some(mid) = self.audio_mid {
+                    sdp.set_direction(mid, Direction::SendRecv);
+                } else {
+                    let mid =
+                        sdp.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+                    self.audio_mid = Some(mid);
+                    self.mid_order.push(mid);
+                }
+                self.shared.audio_negotiated.store(true, Ordering::Relaxed);
+            } else if let Some(mid) = self.audio_mid {
+                sdp.set_direction(mid, Direction::RecvOnly);
+            }
+        }
+        if let Some(video_enabled) = options.video {
+            let recv_video = options.receive_video.unwrap_or(self.config.receive_video);
+            if video_enabled {
+                let dir = if recv_video {
+                    Direction::SendRecv
+                } else {
+                    Direction::SendOnly
+                };
+                if let Some(mid) = self.video_mid {
+                    sdp.set_direction(mid, dir);
+                } else {
+                    let mid = sdp.add_media(MediaKind::Video, dir, None, None, None);
+                    self.video_mid = Some(mid);
+                    self.mid_order.push(mid);
+                }
+                self.shared.video_negotiated.store(true, Ordering::Relaxed);
+            } else if let Some(mid) = self.video_mid {
+                let dir = if recv_video {
+                    Direction::RecvOnly
+                } else {
+                    Direction::Inactive
+                };
+                sdp.set_direction(mid, dir);
+            }
+        }
+        if !sdp.has_changes() {
+            return Err(CallError::Media(
+                "no SDP changes requested for renegotiation".into(),
+            ));
+        }
+        let (offer, pending) = sdp
+            .apply()
+            .ok_or_else(|| CallError::Media("renegotiation produced no SDP offer".into()))?;
+        self.pending_offer = Some(pending);
+        self.emit_initial_candidates();
+        Ok(offer.to_sdp_string())
+    }
+
     fn do_send_frame(
         &mut self,
         kind: MediaTrackKind,
@@ -777,6 +927,23 @@ impl MediaDriver {
             MediaTrackKind::Video => self.video_mid,
         }
         .ok_or_else(|| CallError::Media("media track not negotiated yet".into()))?;
+
+        let payload = {
+            let transform = self
+                .shared
+                .frame_transform
+                .read()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(t) = transform {
+                match t.encrypt_frame(kind, &mid.to_string(), timestamp_us, &data)? {
+                    Some(encrypted) => encrypted,
+                    None => return Ok(()),
+                }
+            } else {
+                data
+            }
+        };
 
         let Some(writer) = self.rtc.writer(mid) else {
             return Err(CallError::Media("track writer unavailable".into()));
@@ -791,7 +958,7 @@ impl MediaDriver {
                 pt,
                 Instant::now(),
                 MediaTime::from_micros(timestamp_us),
-                data,
+                payload,
             )
             .map_err(|e| CallError::Media(format!("frame write error: {e}")))?;
         Ok(())
@@ -866,12 +1033,14 @@ impl MediaDriver {
                         if self.audio_mid.is_none() {
                             self.audio_mid = Some(added.mid);
                         }
+                        self.shared.audio_negotiated.store(true, Ordering::Relaxed);
                         MediaTrackKind::Audio
                     }
                     MediaKind::Video => {
                         if self.video_mid.is_none() {
                             self.video_mid = Some(added.mid);
                         }
+                        self.shared.video_negotiated.store(true, Ordering::Relaxed);
                         MediaTrackKind::Video
                     }
                 };
@@ -884,21 +1053,44 @@ impl MediaDriver {
             Event::MediaData(md) => {
                 let is_video = Some(md.mid) == self.video_mid || md.params.spec().codec.is_video();
                 let kind = if is_video {
-                    self.shared.received_video.fetch_add(1, Ordering::Relaxed);
                     MediaTrackKind::Video
                 } else {
-                    self.shared.received_audio.fetch_add(1, Ordering::Relaxed);
                     MediaTrackKind::Audio
                 };
+                let mid_str = md.mid.to_string();
+                let timestamp_us = md.time.numer();
+                let transform = self
+                    .shared
+                    .frame_transform
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone());
+                let data = if let Some(t) = transform {
+                    match t.decrypt_frame(kind, &mid_str, timestamp_us, &md.data) {
+                        Ok(Some(plaintext)) => plaintext,
+                        Ok(None) => return,
+                        Err(e) => {
+                            tracing::debug!("frame transform decrypt failed (dropping frame): {e}");
+                            return;
+                        }
+                    }
+                } else {
+                    md.data.to_vec()
+                };
+                if is_video {
+                    self.shared.received_video.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.shared.received_audio.fetch_add(1, Ordering::Relaxed);
+                }
                 let frame = MediaFrame {
                     kind,
-                    mid: md.mid.to_string(),
+                    mid: mid_str,
                     pt: *md.pt,
-                    timestamp_us: md.time.numer(),
+                    timestamp_us,
                     clock_rate: md.time.denom(),
                     is_keyframe: md.is_keyframe(),
                     contiguous: md.contiguous,
-                    data: md.data.to_vec(),
+                    data,
                 };
                 // Non-blocking send: if no audio/video playback consumer is open, drop gracefully.
                 let _ = self.frame_tx.try_send(frame);
@@ -1048,6 +1240,165 @@ mod tests {
         assert_eq!(frame.kind, MediaTrackKind::Audio);
         assert_eq!(frame.data, vec![0xF8, 0xFF, 0xFE, 0x01, 0x02]);
         assert!(callee.received_audio_count() >= 1);
+
+        caller.close().await;
+        callee.close().await;
+    }
+
+    struct XorTransform {
+        key: u8,
+        fail_encrypt: bool,
+        fail_decrypt: bool,
+    }
+
+    impl FrameTransform for XorTransform {
+        fn encrypt_frame(
+            &self,
+            _kind: MediaTrackKind,
+            _mid: &str,
+            _timestamp_us: u64,
+            plaintext: &[u8],
+        ) -> Result<Option<Vec<u8>>> {
+            if self.fail_encrypt {
+                return Err(CallError::Media("encrypt failed".into()));
+            }
+            Ok(Some(plaintext.iter().map(|b| b ^ self.key).collect()))
+        }
+
+        fn decrypt_frame(
+            &self,
+            _kind: MediaTrackKind,
+            _mid: &str,
+            _timestamp_us: u64,
+            ciphertext: &[u8],
+        ) -> Result<Option<Vec<u8>>> {
+            if self.fail_decrypt {
+                return Err(CallError::Media("decrypt failed".into()));
+            }
+            Ok(Some(ciphertext.iter().map(|b| b ^ self.key).collect()))
+        }
+    }
+
+    #[tokio::test]
+    async fn protocol_neutral_sdp_ice_renegotiation_and_frame_transform() {
+        let caller = MediaSession::start(MediaConfig {
+            audio: true,
+            video: false,
+            receive_video: false,
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let callee = MediaSession::start(MediaConfig {
+            audio: true,
+            video: false,
+            receive_video: true,
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let caller_events = caller.subscribe();
+        let callee_events = callee.subscribe();
+
+        let offer_sdp = caller.create_sdp_offer().await.unwrap();
+        let answer_sdp = callee.accept_sdp_offer_create_answer(&offer_sdp).await.unwrap();
+        caller.apply_sdp_answer(&answer_sdp).await.unwrap();
+
+        let caller_cand = Candidate::host(caller.local_addr(), "udp")
+            .unwrap()
+            .to_sdp_string();
+        let callee_cand = Candidate::host(callee.local_addr(), "udp")
+            .unwrap()
+            .to_sdp_string();
+        callee.add_remote_ice_candidate(&caller_cand).await.unwrap();
+        caller.add_remote_ice_candidate(&callee_cand).await.unwrap();
+
+        let wait_connected = |mut rx: broadcast::Receiver<MediaEvent>| async move {
+            loop {
+                match rx.recv().await {
+                    Ok(MediaEvent::StateChanged(
+                        MediaConnectionState::Connected | MediaConnectionState::Completed,
+                    )) => return,
+                    Ok(_) => continue,
+                    Err(e) => panic!("event channel error: {e}"),
+                }
+            }
+        };
+
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(wait_connected(caller_events), wait_connected(callee_events));
+        })
+        .await
+        .expect("protocol-neutral WebRTC handshake should connect");
+
+        // Install matching SFrame-style frame transforms on both sides.
+        caller.set_frame_transform(Some(Arc::new(XorTransform {
+            key: 0x5A,
+            fail_encrypt: false,
+            fail_decrypt: false,
+        })));
+        callee.set_frame_transform(Some(Arc::new(XorTransform {
+            key: 0x5A,
+            fail_encrypt: false,
+            fail_decrypt: false,
+        })));
+
+        let mut callee_frames = callee.take_frame_rx().unwrap();
+        let payload = vec![0xF8, 0xFF, 0xFE, 0x10, 0x20];
+        caller
+            .send_audio_frame(40_000, payload.clone())
+            .await
+            .unwrap();
+
+        let frame = timeout(Duration::from_secs(3), callee_frames.recv())
+            .await
+            .expect("callee should receive decrypted audio frame")
+            .expect("frame channel open");
+        assert_eq!(frame.data, payload);
+
+        // Fail-closed: if callee decrypt fails, frame is dropped.
+        callee.set_frame_transform(Some(Arc::new(XorTransform {
+            key: 0x5A,
+            fail_encrypt: false,
+            fail_decrypt: true,
+        })));
+        let prev_count = callee.received_audio_count();
+        caller
+            .send_audio_frame(60_000, vec![0xF8, 0x01, 0x02])
+            .await
+            .unwrap();
+        let dropped = timeout(Duration::from_millis(250), callee_frames.recv()).await;
+        assert!(dropped.is_err(), "failed decrypt must drop frame");
+        assert_eq!(callee.received_audio_count(), prev_count);
+
+        // Fail-closed: if caller encrypt fails, send_audio_frame returns Err.
+        caller.set_frame_transform(Some(Arc::new(XorTransform {
+            key: 0x5A,
+            fail_encrypt: true,
+            fail_decrypt: false,
+        })));
+        assert!(caller.send_audio_frame(80_000, vec![0xF8, 0x03]).await.is_err());
+
+        // Renegotiate SDP: ICE restart + mid-call video upgrade.
+        let reneg_offer = caller
+            .renegotiate_sdp(RenegotiationOptions {
+                ice_restart: true,
+                audio: None,
+                video: Some(true),
+                receive_video: Some(false),
+            })
+            .await
+            .unwrap();
+        assert!(reneg_offer.contains("m=video"));
+        let reneg_answer = callee
+            .accept_sdp_offer_create_answer(&reneg_offer)
+            .await
+            .unwrap();
+        caller.apply_sdp_answer(&reneg_answer).await.unwrap();
 
         caller.close().await;
         callee.close().await;

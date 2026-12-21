@@ -19,6 +19,11 @@ All direct and transitive Rust dependencies are pinned in [Cargo.lock](Cargo.loc
 | `rusqlite` (bundled SQLite 3 + FTS5) | Local storage & full-text search | MIT (SQLite is Public Domain) |
 | `aes`, `aes-gcm`, `cbc`, `curve25519-dalek`, `ed25519-dalek`, `x25519-dalek`, `hkdf`, `hmac`, `sha1`, `sha2`, `zeroize` | Cryptography (Ward PQ & OMEMO) | MIT / Apache-2.0 / BSD-3-Clause |
 | `str0m` | Sans-IO WebRTC for audio/video calls | MIT / Apache-2.0 |
+| `vodozemac` | Matrix Olm / Megolm E2EE & cross-signing cryptography | Apache-2.0 |
+| `pbkdf2`, `bs58` | Matrix SSSS Recovery Key derivation & Base58 encoding | MIT / Apache-2.0 |
+| `tokio-tungstenite` | Async WebSocket transport (MatrixRTC / LiveKit SFU signaling) | MIT / Apache-2.0 |
+| `prost` | Protobuf codec (LiveKit SFU signaling & Signal wire messages) | Apache-2.0 |
+| `jni` | Java Native Interface bindings (`ward-matrix-jni` for Ward Android) | MIT / Apache-2.0 |
 | `oo7`, `zbus` | Secret Service keyring & D-Bus | MIT |
 | `image`, `qrcode` | Image processing & QR codes | MIT / Apache-2.0 |
 | `clap`, `serde`, `serde_json`, `toml`, `tracing`, `chrono`, `uuid`, `url`, `regex` | CLI, serialization, logging, utilities | MIT / Apache-2.0 |

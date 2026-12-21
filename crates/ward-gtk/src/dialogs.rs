@@ -12,7 +12,11 @@ use gtk::{gdk, gio, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use serde_json::Value;
-use ward_core::{AccountRuntime, CoreEvent, message_status, register};
+use ward_core::{AccountRuntime, CoreEvent, Protocol, message_status, register};
+use ward_matrix::auth as mx_auth;
+use ward_matrix::discovery::{MatrixTarget, MatrixUri};
+use ward_matrix::media as mx_media;
+use ward_matrix::rooms::{self as mx_rooms, CreateRoomRequest};
 use ward_storage::secrets::SecretMode;
 use ward_storage::util::{bare_jid, valid_bare_jid};
 use ward_xmpp::uri as xmpp_uri;
@@ -143,7 +147,23 @@ impl AccountChooser {
         let accounts = if enabled.is_empty() { all } else { enabled };
 
         let row = adw::ComboRow::builder().title("Account").build();
-        let labels: Vec<String> = accounts.iter().map(|a| a.display_name()).collect();
+        let has_xmpp = accounts.iter().any(|a| a.row.protocol == Protocol::Xmpp);
+        let has_matrix = accounts.iter().any(|a| a.row.protocol == Protocol::Matrix);
+        let both = has_xmpp && has_matrix;
+        let labels: Vec<String> = accounts
+            .iter()
+            .map(|a| {
+                if both {
+                    let p = match a.row.protocol {
+                        Protocol::Matrix => "Matrix",
+                        Protocol::Xmpp => "XMPP",
+                    };
+                    format!("{} ({p})", a.display_name())
+                } else {
+                    a.display_name()
+                }
+            })
+            .collect();
         let strs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
         row.set_model(Some(&gtk::StringList::new(&strs)));
         if let Some(pid) = preselect_id
@@ -165,7 +185,7 @@ impl AccountChooser {
 // ----------------------------------------------------------------------------- StartChatDialog
 
 pub fn show_start_chat(ctx: Arc<AppContext>, preselect_account_id: Option<i64>, initial_jid: &str) {
-    let base = BaseDialog::new(Arc::clone(&ctx), "New chat", Some("Chat"), 480, -1, false);
+    let base = BaseDialog::new(Arc::clone(&ctx), "New chat", Some("Chat"), 480, 520, false);
     let grp = base.group("", "Enter an address like alex@example.org, or pick a contact");
     let chooser = Rc::new(AccountChooser::new(&ctx, &grp, preselect_account_id));
 
@@ -173,7 +193,38 @@ pub fn show_start_chat(ctx: Arc<AppContext>, preselect_account_id: Option<i64>, 
         .title("Address")
         .text(initial_jid)
         .build();
+    let dir_btn = gtk::Button::builder()
+        .icon_name("system-search-symbolic")
+        .valign(gtk::Align::Center)
+        .tooltip_text("Search Matrix user directory")
+        .visible(false)
+        .build();
+    dir_btn.add_css_class("flat");
+    addr.add_suffix(&dir_btn);
     grp.add(&addr);
+
+    let update_start_labels = {
+        let ch = Rc::clone(&chooser);
+        let g = grp.clone();
+        let a = addr.clone();
+        let db = dir_btn.clone();
+        move || {
+            let is_mx = ch.account().is_some_and(|acc| acc.row.protocol == Protocol::Matrix);
+            db.set_visible(is_mx);
+            if is_mx {
+                g.set_description(Some("Enter @user:server, a matrix.to URI, or search the Matrix User Directory"));
+                a.set_title("Matrix ID (@user:server) or name");
+            } else {
+                g.set_description(Some("Enter an address like alex@example.org, or pick a contact"));
+                a.set_title("Address");
+            }
+        }
+    };
+    update_start_labels();
+    {
+        let u = update_start_labels.clone();
+        chooser.row.connect_selected_notify(move |_| u());
+    }
 
     let suggestions = base.group("Contacts", "");
     let rows: Rc<RefCell<Vec<gtk::Widget>>> = Rc::new(RefCell::new(Vec::new()));
@@ -191,6 +242,35 @@ pub fn show_start_chat(ctx: Arc<AppContext>, preselect_account_id: Option<i64>, 
             let b_c = b.clone();
             b.ctx.spawn_bg(
                 async move {
+                    if acc.row.protocol == Protocol::Matrix {
+                        let mx = core
+                            .backends
+                            .get_matrix(acc.row.id)
+                            .filter(|m| m.online())
+                            .ok_or_else(|| {
+                                ward_core::CoreError::NotConnected(format!(
+                                    "{} is not connected",
+                                    acc.row.jid
+                                ))
+                            })?;
+                        let client = mx.client().ok_or_else(|| {
+                            ward_core::CoreError::NotConnected("Matrix client offline".into())
+                        })?;
+                        let room_id = if jid.starts_with('!') || jid.starts_with('#') {
+                            mx.join_room(&jid).await?
+                        } else {
+                            mx_rooms::create_dm(&client.http, &acc.row.jid, &jid, true).await?
+                        };
+                        let chat_type = if jid.starts_with('!') || jid.starts_with('#') {
+                            "groupchat"
+                        } else {
+                            "chat"
+                        };
+                        return core
+                            .chats
+                            .get_or_create(acc.row.id, &room_id, chat_type, "", true, false)
+                            .await;
+                    }
                     if let Some(sess) = core.sessions.get(acc.row.id)
                         && sess.online()
                         && let Ok(info) = core.disco.info(&sess, Some(&jid), "").await
@@ -276,22 +356,148 @@ pub fn show_start_chat(ctx: Arc<AppContext>, preselect_account_id: Option<i64>, 
     addr.connect_changed(move |_| s2());
     suggest();
 
+    // Matrix User Directory search
+    {
+        let b = base.clone();
+        let ch = Rc::clone(&chooser);
+        let addr_s = addr.clone();
+        let sug_grp = suggestions.clone();
+        let rows_rc = Rc::clone(&rows);
+        let open_fn = open_jid.clone();
+        dir_btn.connect_clicked(move |_| {
+            let q = addr_s.text().trim().to_string();
+            if q.is_empty() {
+                b.toast("Enter a name or @user:server to search");
+                return;
+            }
+            let Some(acc) = ch.account() else {
+                return;
+            };
+            let aid_s = acc.row.id;
+            b.busy(true);
+            let core = Arc::clone(&b.ctx.core);
+            let b_c = b.clone();
+            let sg = sug_grp.clone();
+            let rr = Rc::clone(&rows_rc);
+            let of = open_fn.clone();
+            b.ctx.spawn_bg(
+                async move {
+                    let mx = core
+                        .backends
+                        .get_matrix(acc.row.id)
+                        .filter(|m| m.online())
+                        .ok_or_else(|| ward_core::CoreError::NotConnected("Not connected".into()))?;
+                    let client = mx.client().ok_or_else(|| {
+                        ward_core::CoreError::NotConnected("Matrix client offline".into())
+                    })?;
+                    let resp = mx_rooms::search_user_directory(&client.http, &q, 15).await?;
+                    Ok::<Vec<mx_rooms::UserDirectoryEntry>, ward_core::CoreError>(resp.results)
+                },
+                move |res| {
+                    b_c.busy(false);
+                    for r in rr.borrow_mut().drain(..) {
+                        sg.remove(&r);
+                    }
+                    match res {
+                        Ok(users) => {
+                            for u in users {
+                                let title = u.display_name.as_deref().unwrap_or(&u.user_id).to_string();
+                                let row = adw::ActionRow::builder()
+                                    .title(widgets::escape(&title))
+                                    .subtitle(widgets::escape(&u.user_id))
+                                    .activatable(true)
+                                    .build();
+                                let av = Avatar::new(32, &title, "", None);
+                                av.widget().set_valign(gtk::Align::Center);
+                                row.add_prefix(av.widget());
+                                if let Some(mxc) = u.avatar_url.filter(|s| s.starts_with("mxc://"))
+                                    && let Some(mx) = b_c.ctx.core.backends.get_matrix(aid_s)
+                                {
+                                    if let Some(cached) = mx.cached_avatar_path(&mxc, 64) {
+                                        av.update(&title, &cached.to_string_lossy(), None);
+                                    } else {
+                                        let av_c = av.clone();
+                                        let title_c = title.clone();
+                                        b_c.ctx.spawn_bg(
+                                            async move { mx.fetch_avatar(&mxc, 64).await.ok() },
+                                            move |path_opt| {
+                                                if let Some(p) = path_opt {
+                                                    av_c.update(&title_c, &p.to_string_lossy(), None);
+                                                }
+                                            },
+                                        );
+                                    }
+                                }
+                                let of2 = of.clone();
+                                let uid = u.user_id.clone();
+                                row.connect_activated(move |_| of2(uid.clone()));
+                                sg.add(&row);
+                                rr.borrow_mut().push(row.upcast());
+                            }
+                            sg.set_visible(!rr.borrow().is_empty());
+                        }
+                        Err(e) => b_c.toast(&e.to_string()),
+                    }
+                },
+            );
+        });
+    }
+
     let submit = {
         let b = base.clone();
         let a = addr.clone();
+        let ch = Rc::clone(&chooser);
         let o = open_jid.clone();
         move || {
-            let jid = a.text().trim().to_string();
-            if jid.to_lowercase().starts_with("xmpp:") {
+            let raw = a.text().trim().to_string();
+            if raw.to_lowercase().starts_with("xmpp:") {
                 b.close();
-                b.ctx.open_uri(&jid);
+                b.ctx.open_uri(&raw);
                 return;
             }
-            if !valid_bare_jid(&jid) {
-                b.toast(&format!("“{jid}” is not a valid address"));
+            if raw.contains("matrix.to") || raw.starts_with("matrix:") {
+                match MatrixUri::parse_matrix_to(&raw) {
+                    Ok(uri) => match uri.target {
+                        MatrixTarget::User(u) => {
+                            o(u);
+                            return;
+                        }
+                        MatrixTarget::RoomAlias(al) => {
+                            o(al);
+                            return;
+                        }
+                        MatrixTarget::RoomId(rid) => {
+                            o(rid);
+                            return;
+                        }
+                        MatrixTarget::Event { room, .. } => {
+                            o(room);
+                            return;
+                        }
+                    },
+                    Err(e) => {
+                        b.toast(&format!("Invalid matrix.to URI: {e}"));
+                        return;
+                    }
+                }
+            }
+            let is_mx = ch.account().is_some_and(|acc| acc.row.protocol == Protocol::Matrix);
+            if is_mx {
+                if (raw.starts_with('@') && raw.contains(':'))
+                    || raw.starts_with('!')
+                    || raw.starts_with('#')
+                {
+                    o(raw);
+                } else {
+                    b.toast("Enter a Matrix ID (@user:server) or room (#alias:server)");
+                }
                 return;
             }
-            o(bare_jid(&jid));
+            if !valid_bare_jid(&raw) {
+                b.toast(&format!("“{raw}” is not a valid address"));
+                return;
+            }
+            o(bare_jid(&raw));
         }
     };
     let sub1 = submit.clone();
@@ -305,7 +511,7 @@ pub fn show_start_chat(ctx: Arc<AppContext>, preselect_account_id: Option<i64>, 
 // ----------------------------------------------------------------------------- AddContactDialog
 
 pub fn show_add_contact(ctx: Arc<AppContext>, preselect_account_id: Option<i64>, jid: &str, name: &str) {
-    let base = BaseDialog::new(Arc::clone(&ctx), "Add contact", Some("Add"), 480, -1, false);
+    let base = BaseDialog::new(Arc::clone(&ctx), "Add contact", Some("Add"), 480, 480, false);
     let grp = base.group("", "They get a request to share their status with you");
     let chooser = Rc::new(AccountChooser::new(&ctx, &grp, preselect_account_id));
 
@@ -319,17 +525,56 @@ pub fn show_add_contact(ctx: Arc<AppContext>, preselect_account_id: Option<i64>,
     let msg_row = adw::EntryRow::builder().title("Message (optional)").build();
     grp.add(&msg_row);
 
+    {
+        let ch = Rc::clone(&chooser);
+        let g = grp.clone();
+        let a = addr.clone();
+        let mr = msg_row.clone();
+        let update_add_labels = move || {
+            let is_mx = ch.account().is_some_and(|acc| acc.row.protocol == Protocol::Matrix);
+            mr.set_visible(!is_mx);
+            if is_mx {
+                g.set_description(Some(
+                    "Enter @user:server or a matrix.to URI to start an encrypted DM invite",
+                ));
+                a.set_title("Matrix ID (@user:server)");
+            } else {
+                g.set_description(Some("They get a request to share their status with you"));
+                a.set_title("Address (user@example.org)");
+            }
+        };
+        update_add_labels();
+        chooser.row.connect_selected_notify(move |_| update_add_labels());
+    }
+
     let b = base.clone();
     if let Some(ref btn) = base.action_button {
         btn.connect_clicked(move |_| {
-            let jid_str = bare_jid(addr.text().trim());
-            if !valid_bare_jid(&jid_str) {
-                b.toast(&format!("“{jid_str}” is not a valid address"));
-                return;
-            }
             let Some(acc) = chooser.account() else {
                 b.toast("No account available");
                 return;
+            };
+            let mut raw_addr = addr.text().trim().to_string();
+            if (raw_addr.contains("matrix.to") || raw_addr.starts_with("matrix:"))
+                && let Ok(uri) = MatrixUri::parse_matrix_to(&raw_addr)
+                && let MatrixTarget::User(u) = uri.target
+            {
+                raw_addr = u;
+            }
+            let is_mx = acc.row.protocol == Protocol::Matrix;
+            let jid_str = if is_mx {
+                if !raw_addr.starts_with('@') || !raw_addr.contains(':') {
+                    b.toast("Enter a Matrix ID like @user:server");
+                    return;
+                }
+                raw_addr
+            } else {
+                let j = bare_jid(&raw_addr);
+                if !valid_bare_jid(&j) {
+                    b.toast(&format!("“{j}” is not a valid address"));
+                    return;
+                }
+                j
             };
             let cname = name_row.text().trim().to_string();
             let cmsg = msg_row.text().to_string();
@@ -339,6 +584,27 @@ pub fn show_add_contact(ctx: Arc<AppContext>, preselect_account_id: Option<i64>,
             let j_c = jid_str.clone();
             b.ctx.spawn_bg(
                 async move {
+                    if is_mx {
+                        let mx = core
+                            .backends
+                            .get_matrix(acc.row.id)
+                            .filter(|m| m.online())
+                            .ok_or_else(|| {
+                                ward_core::CoreError::NotConnected(format!(
+                                    "{} is not connected",
+                                    acc.row.jid
+                                ))
+                            })?;
+                        let client = mx.client().ok_or_else(|| {
+                            ward_core::CoreError::NotConnected("Matrix client offline".into())
+                        })?;
+                        let room_id =
+                            mx_rooms::create_dm(&client.http, &acc.row.jid, &j_c, true).await?;
+                        return core
+                            .chats
+                            .get_or_create(acc.row.id, &room_id, "chat", &cname, true, false)
+                            .await;
+                    }
                     let sess = core
                         .sessions
                         .get(acc.row.id)
@@ -375,6 +641,35 @@ pub fn show_add_contact(ctx: Arc<AppContext>, preselect_account_id: Option<i64>,
 
 // ----------------------------------------------------------------------------- JoinGroupDialog
 
+fn normalize_matrix_room_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if (trimmed.starts_with('#') || trimmed.starts_with('!')) && trimmed.contains(':') {
+        return Some(trimmed.to_string());
+    }
+    if (trimmed.contains("matrix.to") || trimmed.starts_with("matrix:"))
+        && let Ok(uri) = MatrixUri::parse_matrix_to(trimmed)
+    {
+        return match uri.target {
+            MatrixTarget::RoomAlias(al) => Some(al),
+            MatrixTarget::RoomId(rid) => Some(rid),
+            MatrixTarget::Event { room, .. } => Some(room),
+            MatrixTarget::User(u) => Some(u),
+        };
+    }
+    if !trimmed.contains(char::is_whitespace)
+        && !trimmed.starts_with('@')
+        && let Some((local, server)) = trimmed.split_once(':')
+        && !local.is_empty()
+        && (server.contains('.') || server.eq_ignore_ascii_case("localhost") || server.contains(':'))
+    {
+        return Some(format!("#{local}:{server}"));
+    }
+    None
+}
+
 pub fn show_join_group(
     ctx: Arc<AppContext>,
     preselect_account_id: Option<i64>,
@@ -386,7 +681,7 @@ pub fn show_join_group(
         "Join group or channel",
         Some("Join"),
         480,
-        560,
+        540,
         false,
     );
     let grp = base.group("", "Enter a group's address, or search public channels");
@@ -427,9 +722,88 @@ pub fn show_join_group(
         .build();
     grp.add(&pw_row);
 
+    let mx_actions_row = adw::ActionRow::builder()
+        .title("Preview or Knock")
+        .subtitle("Peek at world-readable rooms or ask to join restricted rooms")
+        .build();
+    let mx_acts_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    mx_acts_box.set_valign(gtk::Align::Center);
+    let peek_btn = gtk::Button::with_label("Peek…");
+    let knock_btn = gtk::Button::with_label("Ask to Join…");
+    mx_acts_box.append(&peek_btn);
+    mx_acts_box.append(&knock_btn);
+    mx_actions_row.add_suffix(&mx_acts_box);
+    grp.add(&mx_actions_row);
+
+    {
+        let ch = Rc::clone(&chooser);
+        let ar = addr.clone();
+        let ctx_p = Arc::clone(&ctx);
+        peek_btn.connect_clicked(move |_| {
+            let target = ar.text().trim().to_string();
+            if target.is_empty() {
+                return;
+            }
+            if let Some(acc) = ch.account() {
+                show_room_peek_dialog(Arc::clone(&ctx_p), acc.row.id, target);
+            }
+        });
+    }
+    {
+        let ch = Rc::clone(&chooser);
+        let ar = addr.clone();
+        let ctx_k = Arc::clone(&ctx);
+        knock_btn.connect_clicked(move |_| {
+            let target = ar.text().trim().to_string();
+            if target.is_empty() {
+                return;
+            }
+            if let Some(acc) = ch.account() {
+                show_knock_room_dialog(Arc::clone(&ctx_k), acc.row.id, target);
+            }
+        });
+    }
+
     let results_grp = base.group("Public channels", "");
     results_grp.set_visible(false);
     let res_rows: Rc<RefCell<Vec<gtk::Widget>>> = Rc::new(RefCell::new(Vec::new()));
+
+    {
+        let ch = Rc::clone(&chooser);
+        let nr = nick_row.clone();
+        let pr = pw_row.clone();
+        let g = grp.clone();
+        let ar = addr.clone();
+        let sb = search_btn.clone();
+        let mx_act = mx_actions_row.clone();
+        let rg = results_grp.clone();
+        let rr = Rc::clone(&res_rows);
+        let update_join_proto = move || {
+            let is_mx = ch.account().is_some_and(|a| a.row.protocol == Protocol::Matrix);
+            nr.set_visible(!is_mx);
+            pr.set_visible(!is_mx);
+            mx_act.set_visible(is_mx);
+            for r in rr.borrow_mut().drain(..) {
+                rg.remove(&r);
+            }
+            rg.set_visible(false);
+            if is_mx {
+                g.set_description(Some(
+                    "Enter #alias:server, !room_id:server, matrix.to URI, or search Public Rooms",
+                ));
+                ar.set_title("Room (#alias:server, !id:server) or search words");
+                sb.set_tooltip_text(Some("Search Matrix public rooms"));
+                rg.set_title("Public rooms");
+            } else {
+                g.set_description(Some("Enter a group's address, or search public channels"));
+                ar.set_title("Address or search words");
+                sb.set_tooltip_text(Some("Search public channels"));
+                rg.set_title("Public channels");
+            }
+        };
+        update_join_proto();
+        chooser.row.connect_selected_notify(move |_| update_join_proto());
+    }
 
     let do_join = {
         let b = base.clone();
@@ -443,11 +817,25 @@ pub fn show_join_group(
                 && let Some(u) = xmpp_uri::parse_xmpp(&jid)
             {
                 jid = u.jid;
+            } else if (jid.contains("matrix.to") || jid.starts_with("matrix:"))
+                && let Ok(uri) = MatrixUri::parse_matrix_to(&jid)
+            {
+                jid = match uri.target {
+                    MatrixTarget::RoomAlias(al) => al,
+                    MatrixTarget::RoomId(rid) => rid,
+                    MatrixTarget::Event { room, .. } => room,
+                    MatrixTarget::User(u) => u,
+                };
             }
-            let bare = bare_jid(&jid);
             let Some(acc) = ch.account() else {
                 b.toast("No account available");
                 return;
+            };
+            let is_mx = acc.row.protocol == Protocol::Matrix;
+            let bare = if is_mx {
+                normalize_matrix_room_input(&jid).unwrap_or(jid)
+            } else {
+                bare_jid(&jid)
             };
             let nick = n_r.text().trim().to_string();
             let pw = p_r.text().to_string();
@@ -456,6 +844,26 @@ pub fn show_join_group(
             let b_c = b.clone();
             b.ctx.spawn_bg(
                 async move {
+                    if is_mx {
+                        let mx = core
+                            .backends
+                            .get_matrix(acc.row.id)
+                            .filter(|m| m.online())
+                            .ok_or_else(|| {
+                                ward_core::CoreError::NotConnected(format!(
+                                    "{} is not connected",
+                                    acc.row.jid
+                                ))
+                            })?;
+                        let via: Vec<String> = bare
+                            .split_once(':')
+                            .map(|(_, s)| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| vec![s.to_string()])
+                            .unwrap_or_default();
+                        let (_room_id, chat) = mx.join_room_with_via(&bare, &via).await?;
+                        return Ok(chat);
+                    }
                     let sess = core
                         .sessions
                         .get(acc.row.id)
@@ -506,6 +914,45 @@ pub fn show_join_group(
             let j_cb = join_cb.clone();
             b.ctx.spawn_bg(
                 async move {
+                    if acc.row.protocol == Protocol::Matrix {
+                        let mx = core
+                            .backends
+                            .get_matrix(acc.row.id)
+                            .filter(|m| m.online())
+                            .ok_or_else(|| {
+                                ward_core::CoreError::NotConnected("Not connected".into())
+                            })?;
+                        let client = mx.client().ok_or_else(|| {
+                            ward_core::CoreError::NotConnected("Matrix client offline".into())
+                        })?;
+                        let (term, server) = if let Some((l, s)) = q.trim_start_matches('#').split_once(':')
+                            && (s.contains('.') || s.eq_ignore_ascii_case("localhost"))
+                        {
+                            (l.to_string(), Some(s.to_string()))
+                        } else {
+                            (q.clone(), None)
+                        };
+                        let resp = mx_rooms::get_public_rooms(
+                            &client.http,
+                            server.as_deref(),
+                            (!term.is_empty()).then_some(term.as_str()),
+                            25,
+                            None,
+                        )
+                        .await?;
+                        let items: Vec<ward_core::muc::ChannelResult> = resp
+                            .chunk
+                            .into_iter()
+                            .map(|r| ward_core::muc::ChannelResult {
+                                jid: r.canonical_alias.unwrap_or(r.room_id),
+                                name: r.name.unwrap_or_default(),
+                                description: r.topic.unwrap_or_default(),
+                                is_open: r.world_readable,
+                                users: r.num_joined_members,
+                            })
+                            .collect();
+                        return Ok(items);
+                    }
                     let sess = core
                         .sessions
                         .get(acc.row.id)
@@ -574,11 +1021,18 @@ pub fn show_join_group(
 
     let submit = {
         let a_r = addr.clone();
+        let ch = Rc::clone(&chooser);
         let dj = do_join.clone();
         let ds = do_search.clone();
         move || {
             let txt = a_r.text().trim().to_string();
-            if !valid_bare_jid(&bare_jid(&txt)) || !txt.contains('@') {
+            let is_mx = ch.account().is_some_and(|a| a.row.protocol == Protocol::Matrix);
+            let looks_like_addr = if is_mx {
+                normalize_matrix_room_input(&txt).is_some()
+            } else {
+                valid_bare_jid(&bare_jid(&txt)) && txt.contains('@')
+            };
+            if !looks_like_addr {
                 ds();
             } else {
                 dj(None);
@@ -596,7 +1050,7 @@ pub fn show_join_group(
 // ----------------------------------------------------------------------------- NewGroupDialog
 
 pub fn show_new_group(ctx: Arc<AppContext>, preselect_account_id: Option<i64>) {
-    let base = BaseDialog::new(Arc::clone(&ctx), "New group", Some("Create"), 480, 560, false);
+    let base = BaseDialog::new(Arc::clone(&ctx), "New group", Some("Create"), 480, 580, false);
     let grp = base.group("", "");
     let chooser = Rc::new(AccountChooser::new(&ctx, &grp, preselect_account_id));
 
@@ -604,8 +1058,22 @@ pub fn show_new_group(ctx: Arc<AppContext>, preselect_account_id: Option<i64>) {
     grp.add(&name_row);
 
     let kind_row = adw::ComboRow::builder().title("Kind").build();
-    kind_row.set_model(Some(&gtk::StringList::new(&["Private group", "Public channel"])));
     grp.add(&kind_row);
+
+    let space_public_row = adw::SwitchRow::builder()
+        .title("Public Space")
+        .subtitle("Allow anyone to find and join this Space")
+        .active(false)
+        .visible(false)
+        .build();
+    grp.add(&space_public_row);
+
+    let parent_spaces: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let parent_space_row = adw::ComboRow::builder()
+        .title("Parent Space (optional)")
+        .visible(false)
+        .build();
+    grp.add(&parent_space_row);
 
     let desc_row = adw::EntryRow::builder()
         .title("Description (optional)")
@@ -627,19 +1095,136 @@ pub fn show_new_group(ctx: Arc<AppContext>, preselect_account_id: Option<i64>) {
         .build();
     adv.add(&addr_row);
 
-    let update_kind = {
+    let sync_ui = {
+        let ch = Rc::clone(&chooser);
+        let dlg = base.dialog.clone();
         let k = kind_row.clone();
+        let sp = space_public_row.clone();
+        let ps = parent_space_row.clone();
+        let ar = addr_row.clone();
         move || {
-            if k.selected() == 0 {
-                k.set_subtitle("Only invited members; messages can be end-to-end encrypted");
+            let is_mx = ch.account().is_some_and(|a| a.row.protocol == Protocol::Matrix);
+            let sel = k.selected();
+            if is_mx {
+                let title = if sel == 2 {
+                    "New Matrix Space"
+                } else {
+                    "New Matrix Room"
+                };
+                dlg.set_title(title);
+                let sub = match sel {
+                    0 => "Only invited members; messages are end-to-end encrypted",
+                    1 => "Anyone can find and join; not encrypted",
+                    2 => "Organize related Matrix rooms under a shared Space",
+                    _ => "",
+                };
+                k.set_subtitle(sub);
+                sp.set_visible(sel == 2);
+                ps.set_visible(sel != 2);
+                ar.set_title("Address (optional, e.g. #local-alias:server)");
             } else {
-                k.set_subtitle("Anyone can find and join; not encrypted");
+                dlg.set_title("New XMPP Group");
+                let sub = if sel == 0 {
+                    "Only invited members; messages can be end-to-end encrypted"
+                } else {
+                    "Anyone can find and join; not encrypted"
+                };
+                k.set_subtitle(sub);
+                sp.set_visible(false);
+                ps.set_visible(false);
+                ar.set_title("Address (optional, e.g. room@conference.domain)");
             }
         }
     };
-    update_kind();
-    let uk = update_kind.clone();
-    kind_row.connect_selected_notify(move |_| uk());
+
+    let refresh_parent_spaces = {
+        let ctx_ps = Arc::clone(&ctx);
+        let ch = Rc::clone(&chooser);
+        let ps = parent_space_row.clone();
+        let ps_ids = Rc::clone(&parent_spaces);
+        move || {
+            ps_ids.borrow_mut().clear();
+            let mut labels = vec!["None".to_string()];
+            if let Some(acc) = ch.account()
+                && acc.row.protocol == Protocol::Matrix
+            {
+                let aid = acc.row.id;
+                let spaces = ctx_ps
+                    .core
+                    .db
+                    .with_db(|db| {
+                        let rooms = db.list_matrix_rooms(aid)?;
+                        Ok(rooms
+                            .into_iter()
+                            .filter(|r| r.room_type == "m.space")
+                            .collect::<Vec<_>>())
+                    })
+                    .unwrap_or_default();
+                for r in spaces {
+                    let chat_opt = ctx_ps.core.chats.find(aid, &r.room_id, "groupchat");
+                    if chat_opt.as_ref().is_some_and(|c| c.row.is_request) {
+                        continue;
+                    }
+                    let space_name = chat_opt
+                        .map(|c| c.row.name)
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| {
+                            if r.canonical_alias.is_empty() {
+                                r.room_id.clone()
+                            } else {
+                                r.canonical_alias.clone()
+                            }
+                        });
+                    let lbl = if space_name == r.room_id {
+                        r.room_id.clone()
+                    } else {
+                        format!("{space_name} ({})", r.room_id)
+                    };
+                    labels.push(lbl);
+                    ps_ids.borrow_mut().push(r.room_id);
+                }
+            }
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            ps.set_model(Some(&gtk::StringList::new(&refs)));
+            ps.set_selected(0);
+        }
+    };
+
+    let update_kind_model = {
+        let ch = Rc::clone(&chooser);
+        let k = kind_row.clone();
+        let su = sync_ui.clone();
+        let rps = refresh_parent_spaces.clone();
+        let inv_set = Rc::clone(&invitees);
+        let inv_r = invitees_row.clone();
+        move |clear_invitees: bool| {
+            if clear_invitees {
+                inv_set.borrow_mut().clear();
+                inv_r.set_subtitle("Choose contacts to invite");
+            }
+            let is_mx = ch.account().is_some_and(|a| a.row.protocol == Protocol::Matrix);
+            if is_mx {
+                k.set_model(Some(&gtk::StringList::new(&[
+                    "Private group (encrypted)",
+                    "Public room",
+                    "Space (m.space)",
+                ])));
+            } else {
+                k.set_model(Some(&gtk::StringList::new(&["Private group", "Public channel"])));
+            }
+            rps();
+            su();
+        }
+    };
+    update_kind_model(false);
+    {
+        let ukm = update_kind_model.clone();
+        chooser.row.connect_selected_notify(move |_| ukm(true));
+    }
+    {
+        let su = sync_ui.clone();
+        kind_row.connect_selected_notify(move |_| su());
+    }
 
     let ctx_i = Arc::clone(&ctx);
     let ch_i = Rc::clone(&chooser);
@@ -681,7 +1266,7 @@ pub fn show_new_group(ctx: Arc<AppContext>, preselect_account_id: Option<i64>) {
                     } else {
                         format!("{} and {} more", names[..2].join(", "), names.len() - 2)
                     };
-                    inv_r2.set_subtitle(&sub);
+                    inv_r2.set_subtitle(&widgets::escape(&sub));
                 }
             },
         );
@@ -699,10 +1284,19 @@ pub fn show_new_group(ctx: Arc<AppContext>, preselect_account_id: Option<i64>) {
                 b.toast("No account available");
                 return;
             };
-            let preset = if kind_row.selected() == 0 {
-                "private"
-            } else {
-                "public"
+            let preset = match kind_row.selected() {
+                0 => "private",
+                2 => "space",
+                _ => "public",
+            };
+            let space_is_public = space_public_row.is_active();
+            let parent_space_id = {
+                let sel = parent_space_row.selected();
+                if sel > 0 {
+                    parent_spaces.borrow().get((sel - 1) as usize).cloned()
+                } else {
+                    None
+                }
             };
             let desc = desc_row.text().trim().to_string();
             let custom_addr = addr_row.text().trim().to_string();
@@ -712,6 +1306,121 @@ pub fn show_new_group(ctx: Arc<AppContext>, preselect_account_id: Option<i64>) {
             let b_c = b.clone();
             b.ctx.spawn_bg(
                 async move {
+                    if acc.row.protocol == Protocol::Matrix {
+                        let mx = core
+                            .backends
+                            .get_matrix(acc.row.id)
+                            .filter(|m| m.online())
+                            .ok_or_else(|| {
+                                ward_core::CoreError::NotConnected("Not connected".into())
+                            })?;
+                        let client = mx.client().ok_or_else(|| {
+                            ward_core::CoreError::NotConnected("Matrix client offline".into())
+                        })?;
+                        let sel = preset;
+                        let alias_local = (!custom_addr.is_empty()).then(|| {
+                            custom_addr
+                                .trim_start_matches('#')
+                                .split(':')
+                                .next()
+                                .unwrap_or(&custom_addr)
+                                .to_string()
+                        });
+                        let room_id = if sel == "space" {
+                            let req = CreateRoomRequest {
+                                name: Some(name.clone()),
+                                topic: (!desc.is_empty()).then_some(desc.clone()),
+                                room_alias_name: alias_local,
+                                preset: Some(
+                                    if space_is_public {
+                                        "public_chat"
+                                    } else {
+                                        "private_chat"
+                                    }
+                                    .to_string(),
+                                ),
+                                visibility: Some(
+                                    if space_is_public { "public" } else { "private" }.to_string(),
+                                ),
+                                invite: inv_list.clone(),
+                                creation_content: Some(serde_json::json!({ "type": "m.space" })),
+                                ..Default::default()
+                            };
+                            mx_rooms::create_room(&client.http, &req).await?
+                        } else {
+                            let is_public = sel == "public";
+                            let initial_state = if !is_public {
+                                vec![serde_json::json!({
+                                    "type": "m.room.encryption",
+                                    "state_key": "",
+                                    "content": { "algorithm": "m.megolm.v1.aes-sha2" }
+                                })]
+                            } else {
+                                Vec::new()
+                            };
+                            let req = CreateRoomRequest {
+                                name: Some(name.clone()),
+                                topic: (!desc.is_empty()).then_some(desc.clone()),
+                                room_alias_name: alias_local,
+                                preset: Some(
+                                    if is_public {
+                                        "public_chat"
+                                    } else {
+                                        "private_chat"
+                                    }
+                                    .to_string(),
+                                ),
+                                visibility: Some(
+                                    if is_public { "public" } else { "private" }.to_string(),
+                                ),
+                                invite: inv_list.clone(),
+                                initial_state,
+                                ..Default::default()
+                            };
+                            let rid = mx_rooms::create_room(&client.http, &req).await?;
+                            if let Some(ref ps_id) = parent_space_id {
+                                let via_server = acc
+                                    .row
+                                    .jid
+                                    .split_once(':')
+                                    .map(|(_, s)| s.to_string())
+                                    .unwrap_or_default();
+                                let via = if via_server.is_empty() {
+                                    vec![]
+                                } else {
+                                    vec![via_server]
+                                };
+                                let _ = mx_rooms::set_room_state(
+                                    &client.http,
+                                    ps_id,
+                                    "m.space.child",
+                                    &rid,
+                                    &serde_json::json!({ "via": via, "suggested": false }),
+                                )
+                                .await;
+                                let _ = mx_rooms::set_room_state(
+                                    &client.http,
+                                    &rid,
+                                    "m.space.parent",
+                                    ps_id,
+                                    &serde_json::json!({ "via": via, "canonical": true }),
+                                )
+                                .await;
+                            }
+                            rid
+                        };
+                        let mut chat = core
+                            .chats
+                            .get_or_create(acc.row.id, &room_id, "groupchat", &name, true, false)
+                            .await?;
+                        if sel == "space" {
+                            if let Some(obj) = chat.row.options.as_object_mut() {
+                                obj.insert("room_type".into(), Value::String("m.space".into()));
+                            }
+                            let _ = core.chats.save(&chat.row).await;
+                        }
+                        return Ok::<ward_core::ChatRuntime, ward_core::CoreError>(chat);
+                    }
                     let sess = core
                         .sessions
                         .get(acc.row.id)
@@ -780,6 +1489,17 @@ pub fn show_invite_dialog(ctx: Arc<AppContext>, chat_id: i64) {
     let Some(chat) = ctx.core.chats.get(chat_id) else {
         return;
     };
+    let is_matrix_chat = ctx
+        .core
+        .accounts
+        .get(chat.row.account_id)
+        .is_some_and(|a| a.row.protocol == Protocol::Matrix);
+    let own_jid = ctx
+        .core
+        .accounts
+        .get(chat.row.account_id)
+        .map(|a| a.row.jid)
+        .unwrap_or_default();
     let title_name = if chat.row.name.is_empty() {
         &chat.row.jid
     } else {
@@ -790,18 +1510,135 @@ pub fn show_invite_dialog(ctx: Arc<AppContext>, chat_id: i64) {
         &format!("Invite to {title_name}"),
         Some("Invite"),
         480,
-        -1,
+        480,
         false,
     );
-    let grp = base.group("", "");
-    let addr = adw::EntryRow::builder().title("Address").build();
+    let grp = base.group(
+        "",
+        if is_matrix_chat {
+            "Enter @user:server, search the User Directory, or pick a DM peer"
+        } else {
+            ""
+        },
+    );
+    let addr = adw::EntryRow::builder()
+        .title(if is_matrix_chat {
+            "Matrix ID (@user:server) or search"
+        } else {
+            "Address"
+        })
+        .build();
+    let dir_btn = gtk::Button::builder()
+        .icon_name("system-search-symbolic")
+        .valign(gtk::Align::Center)
+        .tooltip_text("Search Matrix user directory")
+        .visible(is_matrix_chat)
+        .build();
+    dir_btn.add_css_class("flat");
+    addr.add_suffix(&dir_btn);
     grp.add(&addr);
     let reason = adw::EntryRow::builder()
         .title("Message (optional)")
+        .visible(!is_matrix_chat)
         .build();
     grp.add(&reason);
 
-    let cgrp = base.group("Contacts", "");
+    let dir_grp = base.group("Directory results", "");
+    dir_grp.set_visible(false);
+    let dir_rows: Rc<RefCell<Vec<gtk::Widget>>> = Rc::new(RefCell::new(Vec::new()));
+    if is_matrix_chat {
+        let b = base.clone();
+        let a_r = addr.clone();
+        let dg = dir_grp.clone();
+        let dr = Rc::clone(&dir_rows);
+        let aid_s = chat.row.account_id;
+        dir_btn.connect_clicked(move |_| {
+            let q = a_r.text().trim().to_string();
+            if q.is_empty() {
+                b.toast("Enter a name or @user:server to search");
+                return;
+            }
+            b.busy(true);
+            let core = Arc::clone(&b.ctx.core);
+            let b_c = b.clone();
+            let dg_c = dg.clone();
+            let dr_c = Rc::clone(&dr);
+            let a_c = a_r.clone();
+            b.ctx.spawn_bg(
+                async move {
+                    let mx = core
+                        .backends
+                        .get_matrix(aid_s)
+                        .filter(|m| m.online())
+                        .ok_or_else(|| ward_core::CoreError::NotConnected("Not connected".into()))?;
+                    let client = mx.client().ok_or_else(|| {
+                        ward_core::CoreError::NotConnected("Matrix client offline".into())
+                    })?;
+                    let resp = mx_rooms::search_user_directory(&client.http, &q, 15).await?;
+                    Ok::<Vec<mx_rooms::UserDirectoryEntry>, ward_core::CoreError>(resp.results)
+                },
+                move |res| {
+                    b_c.busy(false);
+                    for r in dr_c.borrow_mut().drain(..) {
+                        dg_c.remove(&r);
+                    }
+                    match res {
+                        Ok(users) => {
+                            for u in users {
+                                let title = u.display_name.as_deref().unwrap_or(&u.user_id).to_string();
+                                let row = adw::ActionRow::builder()
+                                    .title(widgets::escape(&title))
+                                    .subtitle(widgets::escape(&u.user_id))
+                                    .activatable(true)
+                                    .build();
+                                let av = Avatar::new(32, &title, "", None);
+                                av.widget().set_valign(gtk::Align::Center);
+                                row.add_prefix(av.widget());
+                                if let Some(mxc) = u.avatar_url.filter(|s| s.starts_with("mxc://"))
+                                    && let Some(mx) = b_c.ctx.core.backends.get_matrix(aid_s)
+                                {
+                                    if let Some(cached) = mx.cached_avatar_path(&mxc, 64) {
+                                        av.update(&title, &cached.to_string_lossy(), None);
+                                    } else {
+                                        let av_c = av.clone();
+                                        let title_c = title.clone();
+                                        b_c.ctx.spawn_bg(
+                                            async move { mx.fetch_avatar(&mxc, 64).await.ok() },
+                                            move |path_opt| {
+                                                if let Some(p) = path_opt {
+                                                    av_c.update(&title_c, &p.to_string_lossy(), None);
+                                                }
+                                            },
+                                        );
+                                    }
+                                }
+                                let a2 = a_c.clone();
+                                let uid = u.user_id.clone();
+                                row.connect_activated(move |_| a2.set_text(&uid));
+                                dg_c.add(&row);
+                                dr_c.borrow_mut().push(row.upcast());
+                            }
+                            dg_c.set_visible(!dr_c.borrow().is_empty());
+                            if dr_c.borrow().is_empty() {
+                                b_c.toast("No users found");
+                            }
+                        }
+                        Err(e) => b_c.toast(&e.to_string()),
+                    }
+                },
+            );
+        });
+    }
+
+    let cgrp = base.group(
+        if is_matrix_chat {
+            "Contacts &amp; DM Peers"
+        } else {
+            "Contacts"
+        },
+        "",
+    );
+    let mut seen_jids = HashSet::new();
     let mut contacts: Vec<_> = ctx
         .core
         .roster
@@ -812,6 +1649,9 @@ pub fn show_invite_dialog(ctx: Arc<AppContext>, chat_id: i64) {
         .collect();
     contacts.sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()));
     for c in contacts.into_iter().take(30) {
+        if !seen_jids.insert(c.row.jid.clone()) {
+            continue;
+        }
         let row = adw::ActionRow::builder()
             .title(widgets::escape(&c.display_name))
             .subtitle(&c.row.jid)
@@ -825,11 +1665,51 @@ pub fn show_invite_dialog(ctx: Arc<AppContext>, chat_id: i64) {
         row.connect_activated(move |_| a_c.set_text(&j_c));
         cgrp.add(&row);
     }
+    if is_matrix_chat {
+        for dm in ctx
+            .core
+            .chats
+            .list()
+            .into_iter()
+            .filter(|c| {
+                c.row.account_id == chat.row.account_id
+                    && !c.is_group()
+                    && c.row.jid.starts_with('@')
+                    && c.row.jid != own_jid
+            })
+            .take(30)
+        {
+            if !seen_jids.insert(dm.row.jid.clone()) {
+                continue;
+            }
+            let title = if dm.row.name.is_empty() {
+                dm.row.jid.as_str()
+            } else {
+                dm.row.name.as_str()
+            };
+            let row = adw::ActionRow::builder()
+                .title(widgets::escape(title))
+                .subtitle(widgets::escape(&dm.row.jid))
+                .activatable(true)
+                .build();
+            let av = Avatar::new(32, title, &dm.avatar, None);
+            av.widget().set_valign(gtk::Align::Center);
+            row.add_prefix(av.widget());
+            let a_c = addr.clone();
+            let j_c = dm.row.jid.clone();
+            row.connect_activated(move |_| a_c.set_text(&j_c));
+            cgrp.add(&row);
+        }
+    }
 
     let lgrp = base.group("Link", "");
-    let link = ward_core::muc::MucService::room_address(&chat.row.jid);
+    let link = if is_matrix_chat {
+        format!("https://matrix.to/#/{}", chat.row.jid)
+    } else {
+        ward_core::muc::MucService::room_address(&chat.row.jid)
+    };
     let lrow = adw::ActionRow::builder()
-        .title(&link)
+        .title(widgets::escape(&link))
         .subtitle("Anyone with this link can ask to join")
         .subtitle_selectable(true)
         .build();
@@ -851,11 +1731,21 @@ pub fn show_invite_dialog(ctx: Arc<AppContext>, chat_id: i64) {
     let aid = chat.row.account_id;
     if let Some(ref btn) = base.action_button {
         btn.connect_clicked(move |_| {
-            let jid = bare_jid(addr.text().trim());
-            if !valid_bare_jid(&jid) {
-                b.toast(&format!("“{jid}” is not a valid address"));
-                return;
-            }
+            let raw_addr = addr.text().trim().to_string();
+            let jid = if is_matrix_chat {
+                if !raw_addr.starts_with('@') || !raw_addr.contains(':') {
+                    b.toast("Enter a Matrix ID like @user:server");
+                    return;
+                }
+                raw_addr
+            } else {
+                let j = bare_jid(&raw_addr);
+                if !valid_bare_jid(&j) {
+                    b.toast(&format!("“{j}” is not a valid address"));
+                    return;
+                }
+                j
+            };
             let r_txt = reason.text().to_string();
             let r_jid = room_jid.clone();
             b.busy(true);
@@ -864,6 +1754,16 @@ pub fn show_invite_dialog(ctx: Arc<AppContext>, chat_id: i64) {
             let j_c = jid.clone();
             b.ctx.spawn_bg(
                 async move {
+                    if is_matrix_chat {
+                        let mx = core
+                            .backends
+                            .get_matrix(aid)
+                            .filter(|m| m.online())
+                            .ok_or_else(|| {
+                                ward_core::CoreError::NotConnected("Not connected".into())
+                            })?;
+                        return mx.invite_user(&r_jid, &j_c).await;
+                    }
                     let sess = core
                         .sessions
                         .get(aid)
@@ -897,7 +1797,7 @@ pub fn show_invitation_dialog(
     reason: &str,
     password: &str,
 ) {
-    let base = BaseDialog::new(Arc::clone(&ctx), "Invitation", Some("Join"), 460, -1, false);
+    let base = BaseDialog::new(Arc::clone(&ctx), "Invitation", Some("Join"), 460, 360, false);
     let who = ctx
         .core
         .roster
@@ -1067,10 +1967,25 @@ pub fn show_account_picker(
     parent: Option<&gtk::Widget>,
     on_pick: impl Fn(AccountRuntime) + 'static,
 ) {
-    let base = BaseDialog::new(Arc::clone(&ctx), "Choose an account", None, 440, -1, false);
+    show_account_picker_for_protocol(ctx, None, parent, on_pick);
+}
+
+pub fn show_account_picker_for_protocol(
+    ctx: Arc<AppContext>,
+    protocol: Option<Protocol>,
+    parent: Option<&gtk::Widget>,
+    on_pick: impl Fn(AccountRuntime) + 'static,
+) {
+    let base = BaseDialog::new(Arc::clone(&ctx), "Choose an account", None, 440, 480, false);
     let grp = base.group("", "");
     let cb = Rc::new(on_pick);
-    for acc in ctx.core.accounts.list() {
+    for acc in ctx
+        .core
+        .accounts
+        .list()
+        .into_iter()
+        .filter(|a| protocol.is_none_or(|p| a.row.protocol == p))
+    {
         let row = adw::ActionRow::builder()
             .title(widgets::escape(&acc.display_name()))
             .subtitle(&acc.row.jid)
@@ -1506,7 +2421,7 @@ pub fn show_password_dialog(ctx: Arc<AppContext>, account_id: i64) {
         "Password",
         Some("Connect"),
         440,
-        -1,
+        420,
         false,
     );
     let grp = base.group("", &format!("Enter the password of {}", acc.row.jid));
@@ -1661,7 +2576,7 @@ pub fn show_requests_dialog(ctx: Arc<AppContext>) {
     );
     let grp = base.group(
         "",
-        "People who want to share status with you or wrote to you without being a contact",
+        "Pending contact requests and Matrix room invitations",
     );
     let rows: Rc<RefCell<Vec<gtk::Widget>>> = Rc::new(RefCell::new(Vec::new()));
 
@@ -1673,50 +2588,72 @@ pub fn show_requests_dialog(ctx: Arc<AppContext>) {
             for r in r_rc.borrow_mut().drain(..) {
                 g.remove(&r);
             }
+            let mut seen_mx_invites: HashSet<(i64, String)> = HashSet::new();
             for req in b.ctx.core.requests.list() {
+                let is_mx = b
+                    .ctx
+                    .core
+                    .accounts
+                    .get(req.account_id)
+                    .is_some_and(|a| a.row.protocol == Protocol::Matrix);
+                if is_mx {
+                    seen_mx_invites.insert((req.account_id, req.jid.clone()));
+                }
                 let sub = if !req.text.is_empty() {
                     req.text.clone()
+                } else if is_mx {
+                    "Matrix room invitation".to_string()
                 } else if req.kind == "subscription" {
                     "Wants to share status with you".to_string()
+                } else if req.kind == "muc_invite" {
+                    "Invited you to a group".to_string()
                 } else {
                     "Sent you a message".to_string()
                 };
                 let row = adw::ActionRow::builder()
-                    .title(&req.jid)
+                    .title(widgets::escape(&req.jid))
                     .subtitle(widgets::escape(&sub))
                     .build();
                 let av = Avatar::new(36, &req.jid, "", None);
                 av.widget().set_valign(gtk::Align::Center);
                 row.add_prefix(av.widget());
 
-                let block = gtk::Button::builder()
-                    .icon_name("action-unavailable-symbolic")
-                    .valign(gtk::Align::Center)
-                    .tooltip_text("Block")
-                    .build();
-                block.add_css_class("flat");
-                let b1 = b.clone();
-                let aid1 = req.account_id;
-                let jid1 = req.jid.clone();
-                block.connect_clicked(move |_| {
-                    let core = Arc::clone(&b1.ctx.core);
-                    let j = jid1.clone();
-                    let b_c = b1.clone();
-                    b1.ctx.spawn_bg(
-                        async move { core.decline_request(aid1, &j, true).await },
-                        move |res| {
-                            if let Err(e) = res {
-                                b_c.toast(&e.to_string());
-                            }
-                        },
-                    );
-                });
-                row.add_suffix(&block);
+                let badge = gtk::Label::new(Some(if is_mx { "Matrix" } else { "XMPP" }));
+                badge.add_css_class("dim-label");
+                badge.add_css_class("caption");
+                badge.set_valign(gtk::Align::Center);
+                row.add_suffix(&badge);
+
+                if !is_mx {
+                    let block = gtk::Button::builder()
+                        .icon_name("action-unavailable-symbolic")
+                        .valign(gtk::Align::Center)
+                        .tooltip_text("Block")
+                        .build();
+                    block.add_css_class("flat");
+                    let b1 = b.clone();
+                    let aid1 = req.account_id;
+                    let jid1 = req.jid.clone();
+                    block.connect_clicked(move |_| {
+                        let core = Arc::clone(&b1.ctx.core);
+                        let j = jid1.clone();
+                        let b_c = b1.clone();
+                        b1.ctx.spawn_bg(
+                            async move { core.decline_request(aid1, &j, true).await },
+                            move |res| {
+                                if let Err(e) = res {
+                                    b_c.toast(&e.to_string());
+                                }
+                            },
+                        );
+                    });
+                    row.add_suffix(&block);
+                }
 
                 let decline = gtk::Button::builder()
                     .icon_name("window-close-symbolic")
                     .valign(gtk::Align::Center)
-                    .tooltip_text("Decline")
+                    .tooltip_text(if is_mx { "Decline (Leave)" } else { "Decline" })
                     .build();
                 decline.add_css_class("flat");
                 let b2 = b.clone();
@@ -1740,7 +2677,7 @@ pub fn show_requests_dialog(ctx: Arc<AppContext>) {
                 let accept = gtk::Button::builder()
                     .icon_name("object-select-symbolic")
                     .valign(gtk::Align::Center)
-                    .tooltip_text("Accept")
+                    .tooltip_text(if is_mx { "Accept (Join)" } else { "Accept" })
                     .build();
                 accept.add_css_class("suggested-action");
                 accept.add_css_class("circular");
@@ -1765,6 +2702,110 @@ pub fn show_requests_dialog(ctx: Arc<AppContext>) {
                 g.add(&row);
                 r_rc.borrow_mut().push(row.upcast());
             }
+
+            // Also surface any Matrix request chats not already in core.requests.
+            let invited_rooms: Vec<(i64, String, String)> = b
+                .ctx
+                .core
+                .chats
+                .list()
+                .into_iter()
+                .filter(|c| {
+                    c.row.is_request
+                        && b.ctx
+                            .core
+                            .accounts
+                            .get(c.row.account_id)
+                            .is_some_and(|a| a.row.protocol == Protocol::Matrix)
+                })
+                .map(|c| (c.row.account_id, c.row.jid, c.row.name))
+                .collect();
+            for (aid, room_id, name) in invited_rooms {
+                if !seen_mx_invites.insert((aid, room_id.clone())) {
+                    continue;
+                }
+                let title = if name.is_empty() { &room_id } else { &name };
+                let row = adw::ActionRow::builder()
+                    .title(widgets::escape(title))
+                    .subtitle(widgets::escape(&format!("Matrix room invite · {room_id}")))
+                    .build();
+                let av = Avatar::new(36, title, "", None);
+                av.widget().set_valign(gtk::Align::Center);
+                row.add_prefix(av.widget());
+
+                let badge = gtk::Label::new(Some("Matrix"));
+                badge.add_css_class("dim-label");
+                badge.add_css_class("caption");
+                badge.set_valign(gtk::Align::Center);
+                row.add_suffix(&badge);
+
+                let decline = gtk::Button::builder()
+                    .icon_name("window-close-symbolic")
+                    .valign(gtk::Align::Center)
+                    .tooltip_text("Decline (Leave)")
+                    .build();
+                decline.add_css_class("flat");
+                let b2 = b.clone();
+                let rid2 = room_id.clone();
+                let f2 = r_rc.clone();
+                let g2 = g.clone();
+                let row_w = row.clone();
+                decline.connect_clicked(move |_| {
+                    let core = Arc::clone(&b2.ctx.core);
+                    let r = rid2.clone();
+                    let b_c = b2.clone();
+                    let rw = row_w.clone();
+                    let gg = g2.clone();
+                    let rr = f2.clone();
+                    b2.ctx.spawn_bg(
+                        async move { core.decline_request(aid, &r, false).await },
+                        move |res| match res {
+                            Ok(()) => {
+                                gg.remove(&rw);
+                                rr.borrow_mut().retain(|w| w != rw.upcast_ref::<gtk::Widget>());
+                            }
+                            Err(e) => b_c.toast(&e.to_string()),
+                        },
+                    );
+                });
+                row.add_suffix(&decline);
+
+                let accept = gtk::Button::builder()
+                    .icon_name("object-select-symbolic")
+                    .valign(gtk::Align::Center)
+                    .tooltip_text("Accept (Join)")
+                    .build();
+                accept.add_css_class("suggested-action");
+                accept.add_css_class("circular");
+                let b3 = b.clone();
+                let rid3 = room_id.clone();
+                let row_w2 = row.clone();
+                let g3 = g.clone();
+                let f3 = r_rc.clone();
+                accept.connect_clicked(move |_| {
+                    let core = Arc::clone(&b3.ctx.core);
+                    let r = rid3.clone();
+                    let b_c = b3.clone();
+                    let rw = row_w2.clone();
+                    let gg = g3.clone();
+                    let rr = f3.clone();
+                    b3.ctx.spawn_bg(
+                        async move { core.accept_request(aid, &r).await },
+                        move |res| match res {
+                            Ok(()) => {
+                                gg.remove(&rw);
+                                rr.borrow_mut().retain(|w| w != rw.upcast_ref::<gtk::Widget>());
+                            }
+                            Err(e) => b_c.toast(&e.to_string()),
+                        },
+                    );
+                });
+                row.add_suffix(&accept);
+
+                g.add(&row);
+                r_rc.borrow_mut().push(row.upcast());
+            }
+
             if r_rc.borrow().is_empty() {
                 let row = adw::ActionRow::builder().title("No requests").build();
                 g.add(&row);
@@ -1835,6 +2876,26 @@ pub fn show_profile_dialog(ctx: Arc<AppContext>, account_id: i64) {
                         thumb
                             .write_to(&mut png, image::ImageFormat::Png)
                             .map_err(|e| ward_core::CoreError::Other(e.to_string()))?;
+                        let png_bytes = png.into_inner();
+                        if let Some(mx) = core.backends.get_matrix(account_id)
+                            && mx.online()
+                            && let Some(client) = mx.client()
+                            && let Some(acc) = core.accounts.get(account_id)
+                        {
+                            let mxc = mx_media::upload_media(
+                                &client.http,
+                                png_bytes,
+                                "image/png",
+                                Some("avatar.png"),
+                            )
+                            .await?;
+                            mx_rooms::set_avatar_url(&client.http, &acc.row.jid, &mxc).await?;
+                            let new_av = mx
+                                .cache_and_set_own_avatar(&mxc)
+                                .await
+                                .unwrap_or_default();
+                            return Ok::<String, ward_core::CoreError>(new_av);
+                        }
                         let sess = core
                             .sessions
                             .get(account_id)
@@ -1843,7 +2904,7 @@ pub fn show_profile_dialog(ctx: Arc<AppContext>, account_id: i64) {
                                 ward_core::CoreError::NotConnected("Not connected".into())
                             })?;
                         core.roster
-                            .set_own_avatar(&sess, Some(&png.into_inner()))
+                            .set_own_avatar(&sess, Some(&png_bytes))
                             .await?;
                         Ok::<String, ward_core::CoreError>(
                             core.accounts
@@ -1885,7 +2946,13 @@ pub fn show_profile_dialog(ctx: Arc<AppContext>, account_id: i64) {
                 core.accounts
                     .set_option(account_id, "nickname", Value::String(nick.clone()))
                     .await?;
-                if let Some(sess) = core.sessions.get(account_id)
+                if let Some(mx) = core.backends.get_matrix(account_id)
+                    && mx.online()
+                    && let Some(client) = mx.client()
+                    && let Some(acc) = core.accounts.get(account_id)
+                {
+                    mx_rooms::set_displayname(&client.http, &acc.row.jid, &nick).await?;
+                } else if let Some(sess) = core.sessions.get(account_id)
                     && sess.online()
                 {
                     core.roster.set_own_nickname(&sess, &nick).await?;
@@ -1924,7 +2991,18 @@ pub fn show_profile_dialog(ctx: Arc<AppContext>, account_id: i64) {
     share.add_suffix(&gtk::Image::from_icon_name("ward-qr-symbolic"));
     let b_sh = base.clone();
     let own_jid = acc.row.jid.clone();
+    let is_matrix_acc = acc.row.protocol == Protocol::Matrix;
     share.connect_activated(move |_| {
+        if is_matrix_acc {
+            let link = format!("https://matrix.to/#/{own_jid}");
+            crate::trust::show_share_dialog(
+                Some(b_sh.toasts.upcast_ref::<gtk::Widget>()),
+                "Your Matrix address",
+                &link,
+                "Scan with any Matrix client to message you",
+            );
+            return;
+        }
         let core = Arc::clone(&b_sh.ctx.core);
         let j = own_jid.clone();
         let b2 = b_sh.clone();
@@ -2016,14 +3094,27 @@ pub fn show_profile_dialog(ctx: Arc<AppContext>, account_id: i64) {
     danger.add(&rm);
 
     let del = adw::ActionRow::builder()
-        .title("Delete account on the server…")
+        .title(if is_matrix_acc {
+            "Deactivate Matrix account…"
+        } else {
+            "Delete account on the server…"
+        })
         .activatable(true)
         .build();
     del.add_css_class("error");
     let ctx_del = Arc::clone(&ctx);
     let dlg_c = base.dialog.clone();
+    let tw_del = base.toasts.downgrade();
     del.connect_activated(move |_| {
-        show_delete_account(Arc::clone(&ctx_del), account_id, Some(&dlg_c));
+        if is_matrix_acc {
+            crate::prefs::show_matrix_deactivate_uiaa_dialog(
+                Arc::clone(&ctx_del),
+                account_id,
+                tw_del.upgrade().as_ref().map(|t| t.upcast_ref::<gtk::Widget>()),
+            );
+        } else {
+            show_delete_account(Arc::clone(&ctx_del), account_id, Some(&dlg_c));
+        }
     });
     danger.add(&del);
 
@@ -2043,7 +3134,7 @@ pub fn show_change_password(
         "Change password",
         Some("Change"),
         440,
-        -1,
+        480,
         false,
     );
     let grp = base.group("", &acc.row.jid);
@@ -2074,6 +3165,13 @@ pub fn show_change_password(
             let sm = store_mode.clone();
             b.ctx.spawn_bg(
                 async move {
+                    if let Some(mx) = core.backends.get_matrix(account_id)
+                        && mx.online()
+                        && let Some(client) = mx.client()
+                    {
+                        mx_auth::change_password(&client.http, &p1, true, None).await?;
+                        return Ok::<(), ward_core::CoreError>(());
+                    }
                     let sess = core
                         .sessions
                         .get(account_id)
@@ -2116,7 +3214,7 @@ pub fn show_delete_account(
         "Delete account",
         Some("Delete"),
         460,
-        -1,
+        480,
         true,
     );
     let grp = base.group(
@@ -2199,4 +3297,542 @@ pub fn text_view_dialog(parent: Option<&gtk::Widget>, title: &str, text: &str) {
     tv.set_content(Some(&sc));
     dlg.set_child(Some(&tv));
     dlg.present(parent);
+}
+
+/// Nested Sub-Spaces tree breadcrumbs + Space Home overview (avatar, description,
+/// suggested rooms, search-in-space, `m.space.parent` toggle).
+pub fn show_space_home_dialog(ctx: Arc<AppContext>, account_id: i64, root_space_id: String) {
+    let base = BaseDialog::new(
+        Arc::clone(&ctx),
+        "Space Home",
+        None,
+        620,
+        580,
+        false,
+    );
+
+    // Breadcrumb trail: Vec<(space_id, display_name)>
+    let trail: Rc<RefCell<Vec<(String, String)>>> =
+        Rc::new(RefCell::new(vec![(root_space_id.clone(), root_space_id.clone())]));
+
+    let crumbs_grp = base.group("", "");
+    let crumbs_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    crumbs_box.set_margin_bottom(4);
+    crumbs_grp.add(&crumbs_box);
+
+    let overview_grp = base.group("Space Overview", "");
+    let header_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    header_box.set_margin_top(4);
+    header_box.set_margin_bottom(4);
+    let av_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let meta_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    meta_box.set_hexpand(true);
+    let title_lbl = gtk::Label::new(Some(&root_space_id));
+    title_lbl.add_css_class("title-2");
+    title_lbl.set_xalign(0.0);
+    let topic_lbl = gtk::Label::new(None);
+    topic_lbl.add_css_class("dim-label");
+    topic_lbl.set_xalign(0.0);
+    topic_lbl.set_wrap(true);
+    meta_box.append(&title_lbl);
+    meta_box.append(&topic_lbl);
+    header_box.append(&av_box);
+    header_box.append(&meta_box);
+    overview_grp.add(&header_box);
+
+    let search_entry = gtk::SearchEntry::builder()
+        .placeholder_text("Search rooms and sub-spaces in this Space…")
+        .build();
+    overview_grp.add(&search_entry);
+
+    let rooms_grp = base.group("Rooms &amp; Sub-Spaces", "");
+    let room_rows: Rc<RefCell<Vec<gtk::Widget>>> = Rc::new(RefCell::new(Vec::new()));
+    let cached_children: Rc<RefCell<Vec<ward_matrix::types::SpaceChildInfo>>> =
+        Rc::new(RefCell::new(Vec::new()));
+
+    let load_space: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+
+    let render_children = {
+        let b = base.clone();
+        let rg = rooms_grp.clone();
+        let rr = Rc::clone(&room_rows);
+        let cc = Rc::clone(&cached_children);
+        let se = search_entry.clone();
+        let tr = Rc::clone(&trail);
+        let ls = Rc::clone(&load_space);
+        Rc::new(move || {
+            for w in rr.borrow_mut().drain(..) {
+                rg.remove(&w);
+            }
+            let cur_space_id = tr
+                .borrow()
+                .last()
+                .map(|(id, _)| id.clone())
+                .unwrap_or_default();
+            let q = se.text().trim().to_lowercase();
+            let items = cc.borrow();
+            let mut count = 0usize;
+            for ch in items.iter() {
+                if ch.room_id == cur_space_id {
+                    continue;
+                }
+                let name = ch
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&ch.room_id);
+                let topic = ch.topic.as_deref().unwrap_or("");
+                if !q.is_empty()
+                    && !name.to_lowercase().contains(&q)
+                    && !topic.to_lowercase().contains(&q)
+                    && !ch.room_id.to_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                count += 1;
+                let is_subspace = ch.room_type.as_deref() == Some("m.space");
+                let mut sub_parts = Vec::new();
+                if is_subspace {
+                    sub_parts.push("Sub-Space".to_string());
+                } else {
+                    sub_parts.push(format!("{} members", ch.num_joined_members));
+                }
+                if ch.suggested {
+                    sub_parts.push("Suggested".to_string());
+                }
+                if !topic.is_empty() {
+                    sub_parts.push(topic.to_string());
+                }
+                let row = adw::ActionRow::builder()
+                    .title(widgets::escape(name))
+                    .subtitle(widgets::escape(&sub_parts.join(" · ")))
+                    .build();
+
+                let btns = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                btns.set_valign(gtk::Align::Center);
+
+                // m.space.parent toggle
+                let parent_btn = gtk::ToggleButton::with_label("Parent");
+                parent_btn.set_tooltip_text(Some("Toggle m.space.parent link to this Space"));
+                {
+                    let b2 = b.clone();
+                    let ch_id = ch.room_id.clone();
+                    let sp_id = cur_space_id.clone();
+                    let via = ch.via.clone();
+                    parent_btn.connect_toggled(move |tb| {
+                        let active = tb.is_active();
+                        let core = Arc::clone(&b2.ctx.core);
+                        let ch_id2 = ch_id.clone();
+                        let sp_id2 = sp_id.clone();
+                        let via2 = via.clone();
+                        let b3 = b2.clone();
+                        b2.ctx.spawn_bg_res(
+                            async move {
+                                let mx = core
+                                    .backends
+                                    .get_matrix(account_id)
+                                    .filter(|m| m.online())
+                                    .ok_or_else(|| {
+                                        ward_core::CoreError::NotConnected("Not connected".into())
+                                    })?;
+                                let client = mx.client().ok_or_else(|| {
+                                    ward_core::CoreError::NotConnected(
+                                        "Matrix client offline".into(),
+                                    )
+                                })?;
+                                let content = if active {
+                                    serde_json::json!({ "via": via2, "canonical": true })
+                                } else {
+                                    serde_json::json!({})
+                                };
+                                mx_rooms::set_room_state(
+                                    &client.http,
+                                    &ch_id2,
+                                    "m.space.parent",
+                                    &sp_id2,
+                                    &content,
+                                )
+                                .await?;
+                                Ok(())
+                            },
+                            move |_| {
+                                b3.toast(if active {
+                                    "m.space.parent linked"
+                                } else {
+                                    "m.space.parent unlinked"
+                                });
+                            },
+                        );
+                    });
+                }
+                btns.append(&parent_btn);
+
+                if is_subspace {
+                    let open_sub = gtk::Button::with_label("Open →");
+                    open_sub.add_css_class("suggested-action");
+                    let tr2 = Rc::clone(&tr);
+                    let ch_id = ch.room_id.clone();
+                    let ch_name = name.to_string();
+                    let ls2 = Rc::clone(&ls);
+                    open_sub.connect_clicked(move |_| {
+                        tr2.borrow_mut().push((ch_id.clone(), ch_name.clone()));
+                        if let Some(f) = ls2.borrow().as_ref() {
+                            f();
+                        }
+                    });
+                    btns.append(&open_sub);
+                } else {
+                    let peek_btn = gtk::Button::with_label("Peek");
+                    let ctx_p = Arc::clone(&b.ctx);
+                    let ch_id_p = ch.room_id.clone();
+                    peek_btn.connect_clicked(move |_| {
+                        show_room_peek_dialog(Arc::clone(&ctx_p), account_id, ch_id_p.clone());
+                    });
+                    btns.append(&peek_btn);
+
+                    let join_btn = gtk::Button::with_label("Join");
+                    join_btn.add_css_class("suggested-action");
+                    let b2 = b.clone();
+                    let ch_id_j = ch.room_id.clone();
+                    let via_j = ch.via.clone();
+                    join_btn.connect_clicked(move |_| {
+                        let core = Arc::clone(&b2.ctx.core);
+                        let ch_id2 = ch_id_j.clone();
+                        let via2 = via_j.clone();
+                        let b3 = b2.clone();
+                        b2.ctx.spawn_bg_res(
+                            async move {
+                                let mx = core
+                                    .backends
+                                    .get_matrix(account_id)
+                                    .filter(|m| m.online())
+                                    .ok_or_else(|| {
+                                        ward_core::CoreError::NotConnected("Not connected".into())
+                                    })?;
+                                let (rid, _chat) = mx.join_room_with_via(&ch_id2, &via2).await?;
+                                Ok::<_, ward_core::CoreError>(rid)
+                            },
+                            move |_| b3.toast("Joined room"),
+                        );
+                    });
+                    btns.append(&join_btn);
+                }
+
+                row.add_suffix(&btns);
+                rg.add(&row);
+                rr.borrow_mut().push(row.upcast());
+            }
+            if count == 0 {
+                let empty = adw::ActionRow::builder()
+                    .title("No matching rooms in this Space")
+                    .build();
+                rg.add(&empty);
+                rr.borrow_mut().push(empty.upcast());
+            }
+        })
+    };
+
+    let load_fn = {
+        let b = base.clone();
+        let tr = Rc::clone(&trail);
+        let cb = crumbs_box.clone();
+        let tl = title_lbl.clone();
+        let tpl = topic_lbl.clone();
+        let ab = av_box.clone();
+        let cc = Rc::clone(&cached_children);
+        let rc = Rc::clone(&render_children);
+        let ls = Rc::clone(&load_space);
+        Rc::new(move || {
+            while let Some(c) = cb.first_child() {
+                cb.remove(&c);
+            }
+            let trail_snap = tr.borrow().clone();
+            for (idx, (sid, sname)) in trail_snap.iter().enumerate() {
+                if idx > 0 {
+                    cb.append(&gtk::Label::new(Some("›")));
+                }
+                let btn = gtk::Button::with_label(sname);
+                btn.add_css_class("flat");
+                if idx + 1 == trail_snap.len() {
+                    btn.set_sensitive(false);
+                }
+                let tr2 = Rc::clone(&tr);
+                let ls2 = Rc::clone(&ls);
+                let target_len = idx + 1;
+                btn.connect_clicked(move |_| {
+                    tr2.borrow_mut().truncate(target_len);
+                    if let Some(f) = ls2.borrow().as_ref() {
+                        f();
+                    }
+                });
+                cb.append(&btn);
+                let _ = sid;
+            }
+
+            let cur_id = trail_snap
+                .last()
+                .map(|(id, _)| id.clone())
+                .unwrap_or_default();
+            let core = Arc::clone(&b.ctx.core);
+            let b2 = b.clone();
+            let tl2 = tl.clone();
+            let tpl2 = tpl.clone();
+            let ab2 = ab.clone();
+            let cc2 = Rc::clone(&cc);
+            let rc2 = Rc::clone(&rc);
+            let cur_id_cb = cur_id.clone();
+            b.ctx.spawn_bg(
+                async move {
+                    let mx = core
+                        .backends
+                        .get_matrix(account_id)
+                        .filter(|m| m.online())
+                        .ok_or_else(|| {
+                            ward_core::CoreError::NotConnected("Not connected".into())
+                        })?;
+                    let client = mx.client().ok_or_else(|| {
+                        ward_core::CoreError::NotConnected("Matrix client offline".into())
+                    })?;
+                    let hier =
+                        mx_rooms::get_space_hierarchy(&client.http, &cur_id, Some(1), Some(50), None)
+                            .await?;
+                    Ok::<_, ward_core::CoreError>(hier.rooms)
+                },
+                move |res| match res {
+                    Ok(rooms) => {
+                        if let Some(root_info) =
+                            rooms.iter().find(|r| r.room_id == cur_id_cb)
+                        {
+                            let rname = root_info
+                                .name
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&cur_id_cb);
+                            tl2.set_text(rname);
+                            tpl2.set_text(root_info.topic.as_deref().unwrap_or(""));
+                            while let Some(c) = ab2.first_child() {
+                                ab2.remove(&c);
+                            }
+                            let av = Avatar::new(56, rname, "", None);
+                            ab2.append(av.widget());
+                        }
+                        *cc2.borrow_mut() = rooms;
+                        rc2();
+                    }
+                    Err(e) => b2.toast(&e.to_string()),
+                },
+            );
+        })
+    };
+    *load_space.borrow_mut() = Some(Rc::clone(&load_fn) as Rc<dyn Fn()>);
+    {
+        let rc = Rc::clone(&render_children);
+        search_entry.connect_search_changed(move |_| rc());
+    }
+    load_fn();
+
+    if let Some(win) = ctx.window() {
+        base.present(Some(&win));
+    }
+}
+
+/// Preview a `world_readable` Matrix room without joining (`peek_room_state` + `peek_room_messages`).
+pub fn show_room_peek_dialog(ctx: Arc<AppContext>, account_id: i64, room_id_or_alias: String) {
+    let base = BaseDialog::new(
+        Arc::clone(&ctx),
+        &format!("Peek Room — {room_id_or_alias}"),
+        Some("Join Room"),
+        540,
+        520,
+        false,
+    );
+
+    let info_grp = base.group("Room Preview (World Readable)", "");
+    let name_row = adw::ActionRow::builder()
+        .title("Loading room state…")
+        .build();
+    info_grp.add(&name_row);
+
+    let msg_grp = base.group("Recent Messages", "");
+    let resolved_room_id: Rc<RefCell<String>> = Rc::new(RefCell::new(room_id_or_alias.clone()));
+
+    {
+        let core = Arc::clone(&ctx.core);
+        let nr = name_row.clone();
+        let mg = msg_grp.clone();
+        let r_ref = Rc::clone(&resolved_room_id);
+        let target = room_id_or_alias.clone();
+        ctx.spawn_bg(
+            async move {
+                let mx = core
+                    .backends
+                    .get_matrix(account_id)
+                    .filter(|m| m.online())
+                    .ok_or_else(|| ward_core::CoreError::NotConnected("Not connected".into()))?;
+                let client = mx.client().ok_or_else(|| {
+                    ward_core::CoreError::NotConnected("Matrix client offline".into())
+                })?;
+                let rid = if target.starts_with('#') {
+                    mx_rooms::resolve_room_alias(&client.http, &target)
+                        .await?
+                        .room_id
+                } else {
+                    target
+                };
+                let state = mx.peek_room_state(&rid).await.unwrap_or_default();
+                let msgs = mx
+                    .peek_room_messages(&rid, None, None, "b", Some(25), None)
+                    .await?;
+                Ok::<_, ward_core::CoreError>((rid, state, msgs.chunk))
+            },
+            move |res| match res {
+                Ok((rid, state, chunk)) => {
+                    *r_ref.borrow_mut() = rid.clone();
+                    let mut rname = rid.clone();
+                    let mut rtopic = String::new();
+                    for ev in &state {
+                        match ev.event_type.as_str() {
+                            "m.room.name" => {
+                                if let Some(n) = ev
+                                    .content
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                {
+                                    rname = n.to_string();
+                                }
+                            }
+                            "m.room.topic" => {
+                                if let Some(t) = ev
+                                    .content
+                                    .get("topic")
+                                    .and_then(|v| v.as_str())
+                                {
+                                    rtopic = t.to_string();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    nr.set_title(&widgets::escape(&rname));
+                    nr.set_subtitle(&widgets::escape(&rtopic));
+
+                    if chunk.is_empty() {
+                        let empty = adw::ActionRow::builder()
+                            .title("No readable messages")
+                            .build();
+                        mg.add(&empty);
+                    } else {
+                        for ev in chunk.into_iter().rev() {
+                            if ev.event_type != "m.room.message" {
+                                continue;
+                            }
+                            let sender = ev.sender.as_deref().unwrap_or("unknown");
+                            let body = ev
+                                .content
+                                .get("body")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let row = adw::ActionRow::builder()
+                                .title(widgets::escape(sender))
+                                .subtitle(widgets::escape(body))
+                                .build();
+                            mg.add(&row);
+                        }
+                    }
+                }
+                Err(e) => {
+                    nr.set_title("Cannot peek room");
+                    nr.set_subtitle(&widgets::escape(&e.to_string()));
+                }
+            },
+        );
+    }
+
+    if let Some(btn) = &base.action_button {
+        let b_c = base.clone();
+        let r_ref = Rc::clone(&resolved_room_id);
+        btn.connect_clicked(move |_| {
+            let rid = r_ref.borrow().clone();
+            let core = Arc::clone(&b_c.ctx.core);
+            let b2 = b_c.clone();
+            b_c.ctx.spawn_bg_res(
+                async move {
+                    let mx = core
+                        .backends
+                        .get_matrix(account_id)
+                        .filter(|m| m.online())
+                        .ok_or_else(|| ward_core::CoreError::NotConnected("Not connected".into()))?;
+                    let joined = mx.join_room(&rid).await?;
+                    let _ = mx.hydrate_room(&joined).await?;
+                    Ok(())
+                },
+                move |_| {
+                    b2.toast("Joined room");
+                    b2.close();
+                },
+            );
+        });
+    }
+
+    if let Some(win) = ctx.window() {
+        base.present(Some(&win));
+    }
+}
+
+/// Knock ("Ask to Join") dialog for restricted/knock Matrix rooms.
+pub fn show_knock_room_dialog(ctx: Arc<AppContext>, account_id: i64, room_id_or_alias: String) {
+    let base = BaseDialog::new(
+        Arc::clone(&ctx),
+        "Ask to Join Room (Knock)",
+        Some("Ask to Join"),
+        420,
+        280,
+        false,
+    );
+    let grp = base.group(
+        &format!("Request access to {room_id_or_alias}"),
+        "Send a knock request to the room moderators with an optional reason",
+    );
+    let reason_row = adw::EntryRow::builder()
+        .title("Reason (optional)")
+        .build();
+    grp.add(&reason_row);
+
+    if let Some(btn) = &base.action_button {
+        let b_c = base.clone();
+        let target = room_id_or_alias.clone();
+        btn.connect_clicked(move |_| {
+            let reason = reason_row.text().trim().to_string();
+            let core = Arc::clone(&b_c.ctx.core);
+            let t2 = target.clone();
+            let b2 = b_c.clone();
+            b_c.ctx.spawn_bg_res(
+                async move {
+                    let mx = core
+                        .backends
+                        .get_matrix(account_id)
+                        .filter(|m| m.online())
+                        .ok_or_else(|| ward_core::CoreError::NotConnected("Not connected".into()))?;
+                    let client = mx.client().ok_or_else(|| {
+                        ward_core::CoreError::NotConnected("Matrix client offline".into())
+                    })?;
+                    let r_opt = if reason.is_empty() {
+                        None
+                    } else {
+                        Some(reason.as_str())
+                    };
+                    mx_rooms::knock_room(&client.http, &t2, &[], r_opt).await?;
+                    Ok(())
+                },
+                move |_| {
+                    b2.toast("Knock request sent");
+                    b2.close();
+                },
+            );
+        });
+    }
+
+    if let Some(win) = ctx.window() {
+        base.present(Some(&win));
+    }
 }

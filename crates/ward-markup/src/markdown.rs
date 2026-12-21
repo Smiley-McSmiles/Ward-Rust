@@ -16,6 +16,7 @@ pub const SAFE_SCHEMES: &[&str] = &[
     "http://",
     "https://",
     "xmpp:",
+    "matrix:",
     "mailto:",
     "geo:",
     "tel:",
@@ -28,7 +29,7 @@ const MAX_DELIM_COUNT: usize = 2_000;
 const MAX_FALLBACK_BLOCKS: usize = 512;
 
 static URL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:https?://|aesgcm://|www\.)[^\s<>\"'`]+|xmpp:[^\s<>\"'`]+|geo:-?\d[\d.,;=a-z-]*"#)
+    Regex::new(r#"(?i)(?:https?://|aesgcm://|www\.)[^\s<>\"'`]+|(?:xmpp|matrix):[^\s<>\"'`]+|geo:-?\d[\d.,;=a-z-]*"#)
         .expect("valid URL regex")
 });
 

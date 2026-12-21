@@ -6,7 +6,9 @@ use std::sync::{Arc, RwLock, Weak};
 
 use serde_json::{Map, Value};
 use tracing::warn;
+use ward_storage::models::Protocol;
 use ward_storage::schema::{self, ACCOUNT_SPECS};
+use ward_storage::util::{normalize_account_id, valid_account_id};
 use ward_storage::{DbHandle, SecretMode, SecretStore};
 
 use crate::Core;
@@ -54,13 +56,33 @@ impl Accounts {
         self.by_id.read().unwrap().get(&account_id).cloned()
     }
 
+    pub fn set_state(
+        &self,
+        account_id: i64,
+        state: AccountState,
+        step: &str,
+        error: &str,
+        error_kind: &str,
+    ) {
+        if let Some(acc) = self.by_id.write().unwrap().get_mut(&account_id) {
+            acc.state = state;
+            acc.step = step.to_string();
+            acc.error = error.to_string();
+            acc.error_kind = error_kind.to_string();
+        }
+    }
+
     pub fn find(&self, jid: &str) -> Option<AccountRuntime> {
-        let bare = util::bare_jid(jid);
+        let key = if jid.trim().starts_with('@') {
+            normalize_account_id(Protocol::Matrix, jid)
+        } else {
+            util::bare_jid(jid)
+        };
         self.by_id
             .read()
             .unwrap()
             .values()
-            .find(|a| a.row.jid == bare)
+            .find(|a| a.row.jid == key)
             .cloned()
     }
 
@@ -152,14 +174,116 @@ impl Accounts {
         Ok(acc)
     }
 
+    pub async fn add_matrix(
+        &self,
+        mxid: &str,
+        homeserver_url: &str,
+        device_id: &str,
+        access_token: Option<&str>,
+        store_mode: &str,
+        options: Option<Map<String, Value>>,
+    ) -> Result<AccountRuntime> {
+        let norm = normalize_account_id(Protocol::Matrix, mxid);
+        if !valid_account_id(Protocol::Matrix, &norm) {
+            return Err(CoreError::Other(format!("not a valid Matrix ID: {norm}")));
+        }
+        if self.find(&norm).is_some() {
+            return Err(CoreError::Other(format!("{norm} is already added")));
+        }
+
+        let mut opts = options.unwrap_or_default();
+        if store_mode != "keyring" {
+            opts.insert(
+                "store_password".to_string(),
+                Value::String(store_mode.to_string()),
+            );
+        }
+
+        let count = self.by_id.read().unwrap().len();
+        let color = PALETTE[count % PALETTE.len()].to_string();
+        let position = count as i64;
+        let cleaned = clean_options(&opts);
+
+        let norm_clone = norm.clone();
+        let hs_clone = homeserver_url.trim_end_matches('/').to_string();
+        let dev_clone = device_id.to_string();
+        let color_clone = color.clone();
+        let row = self
+            .db
+            .run(move |db| {
+                db.insert_matrix_account(
+                    &norm_clone,
+                    &hs_clone,
+                    &dev_clone,
+                    true,
+                    &color_clone,
+                    "",
+                    position,
+                    &cleaned,
+                )
+            })
+            .await?;
+
+        let mut acc = AccountRuntime::from_row(row);
+        if let Some(tok) = access_token.filter(|t| !t.is_empty()) {
+            let mode = SecretMode::from_str_lossy(&acc.option_str("store_password"));
+            if let Err(e) = self
+                .secrets
+                .store(&norm, tok, mode, "matrix_access_token")
+                .await
+            {
+                warn!("{norm}: access token kept for this session only: {e}");
+                self.secrets
+                    .remember_for_session(&norm, tok, "matrix_access_token");
+                if let Some(obj) = acc.row.options.as_object_mut() {
+                    obj.insert("_keyring_failed".to_string(), Value::Bool(true));
+                }
+            }
+        }
+
+        {
+            self.by_id.write().unwrap().insert(acc.row.id, acc.clone());
+            self.order.write().unwrap().push(acc.row.id);
+        }
+        self.emit(CoreEvent::AccountUpdated(acc.row.clone()));
+        Ok(acc)
+    }
+
     pub async fn remove(&self, account_id: i64) -> Result<bool> {
+        self.remove_with_options(account_id, false).await
+    }
+
+    pub async fn remove_with_options(
+        &self,
+        account_id: i64,
+        logout_matrix_device: bool,
+    ) -> Result<bool> {
+        if let Some(core) = self.core.upgrade() {
+            if logout_matrix_device
+                && let Some(mx) = core.backends.get_matrix(account_id)
+                && mx.online()
+            {
+                let _ = mx.logout_device(false).await;
+            }
+            if let Some(b) = core.backends.remove(account_id) {
+                b.stop(true).await;
+            }
+            core.sessions.remove(account_id).await;
+        }
         let removed_acc = self.get(account_id);
         let existed = self
             .db
             .run(move |db| db.delete_account(account_id))
             .await?;
         if let Some(acc) = removed_acc {
-            let _ = self.secrets.clear(&acc.row.jid, "password").await;
+            match acc.row.protocol {
+                Protocol::Xmpp => {
+                    let _ = self.secrets.clear(&acc.row.jid, "password").await;
+                }
+                Protocol::Matrix => {
+                    let _ = self.secrets.clear(&acc.row.jid, "matrix_access_token").await;
+                }
+            }
         }
         self.by_id.write().unwrap().remove(&account_id);
         self.order.write().unwrap().retain(|&id| id != account_id);
@@ -227,6 +351,10 @@ impl Accounts {
                     && let Some(s) = coerced.as_str()
                 {
                     acc.status = s.to_string();
+                } else if key == "_avatar_path"
+                    && let Some(s) = coerced.as_str()
+                {
+                    acc.avatar = s.to_string();
                 }
                 true
             }
@@ -276,13 +404,28 @@ impl Accounts {
         self.save_options(account_id).await
     }
 
-    pub async fn set_password(&self, account_id: i64, password: &str) -> Result<()> {
+    pub async fn set_matrix_access_token(&self, account_id: i64, token: &str) -> Result<()> {
         let Some(acc) = self.get(account_id) else {
             return Err(CoreError::AccountNotFound(account_id));
         };
         let mode = SecretMode::from_str_lossy(&acc.option_str("store_password"));
         self.secrets
-            .store(&acc.row.jid, password, mode, "password")
+            .store(&acc.row.jid, token, mode, "matrix_access_token")
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_password(&self, account_id: i64, password: &str) -> Result<()> {
+        let Some(acc) = self.get(account_id) else {
+            return Err(CoreError::AccountNotFound(account_id));
+        };
+        let mode = SecretMode::from_str_lossy(&acc.option_str("store_password"));
+        let key = match acc.row.protocol {
+            Protocol::Matrix => "matrix_access_token",
+            Protocol::Xmpp => "password",
+        };
+        self.secrets
+            .store(&acc.row.jid, password, mode, key)
             .await?;
         Ok(())
     }

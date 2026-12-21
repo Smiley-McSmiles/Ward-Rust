@@ -691,7 +691,7 @@ fn xep_message_extensions_conformance() {
     // XEP-0425 Moderation (both v1 and legacy v0)
     let [mod_v1, mod_v0] = moderation_request("stanza-1", "spam");
     assert_eq!(mod_v1.ns, NS_MODERATE);
-    assert_eq!(mod_v0.child("moderate", NS_MODERATE_0).is_some(), true);
+    assert!(mod_v0.child("moderate", NS_MODERATE_0).is_some());
 
     let mod_v1_msg = Element::from_xml(&format!(
         "<message xmlns='{NS_CLIENT}' from='room@muc.example.org' type='groupchat'>\
@@ -724,4 +724,108 @@ fn xep_message_extensions_conformance() {
     let mut mk_msg = build_message("bob@example.org", "chat", Some("mk1"), None);
     add_marker(&mut mk_msg, MarkerKind::Displayed, "msg-1");
     assert_eq!(parse_message(&mk_msg).marker, Some((MarkerKind::Displayed, "msg-1".into())));
+}
+
+#[test]
+fn xml_empty_ns_reset_grandchild_and_rfc6120_restricted_xml() {
+    // Child resetting xmlns="" under jabber:client must propagate "" to grandchildren
+    let mut root = Element::new("message", NS_CLIENT);
+    let mut empty_ns = Element::new("wrapper", "");
+    empty_ns.add_child(Element::new("inner_empty", ""));
+    empty_ns.add_child(Element::new("inner_client", NS_CLIENT));
+    root.add_child(empty_ns);
+
+    let xml = root.to_xml_with_parent_ns(NS_CLIENT);
+    let reparsed = Element::from_xml(&format!("<root xmlns='{NS_CLIENT}'>{xml}</root>"))
+        .unwrap()
+        .child("message", NS_CLIENT)
+        .unwrap()
+        .clone();
+    let w = reparsed.child("wrapper", "").unwrap();
+    assert_eq!(w.ns, "");
+    assert_eq!(w.child("inner_empty", "").unwrap().ns, "");
+    assert_eq!(w.child("inner_client", NS_CLIENT).unwrap().ns, NS_CLIENT);
+
+    // RFC 6120 §11.1 forbids DOCTYPE / ENTITY in XMPP streams
+    let mut framer = StreamFramer::new();
+    framer
+        .push_bytes(b"<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams'><!DOCTYPE foo><message/>")
+        .unwrap();
+    assert!(matches!(framer.next_frame().unwrap(), Some(StreamFrame::Open { .. })));
+    assert!(framer.next_frame().is_err());
+}
+
+#[test]
+fn xep0115_identity_tuple_sort_xep0420_sce_proxy_ipv6_and_uri_edge_cases() {
+    // XEP-0115 §5.1: category "a" MUST sort before "a-b" even though '/' > '-' in ASCII
+    let info_ab = DiscoInfo {
+        identities: vec![
+            Identity {
+                category: "a-b".into(),
+                kind: "pc".into(),
+                lang: String::new(),
+                name: "Two".into(),
+            },
+            Identity {
+                category: "a".into(),
+                kind: "pc".into(),
+                lang: String::new(),
+                name: "One".into(),
+            },
+        ],
+        ..Default::default()
+    };
+    let expected = BASE64.encode(sha1::Sha1::digest(b"a/pc//One<a-b/pc//Two<"));
+    assert_eq!(disco::caps_hash(&info_ab), expected);
+
+    // XEP-0420 SCE keeps XEP-0424 <retract>, <apply-to>, and XEP-0333 <acknowledged> inside SCE
+    let mut ret = build_message("bob@example.org", "chat", Some("r-sce"), None);
+    add_retraction(&mut ret, "target-99");
+    add_marker(&mut ret, MarkerKind::Acknowledged, "target-98");
+    let (inside, outside) = ward_xmpp::stanzas::split_content(&ret);
+    assert!(inside.iter().any(|e| e.name == "retract"));
+    assert!(inside.iter().any(|e| e.name == "apply-to"));
+    assert!(inside.iter().any(|e| e.name == "acknowledged"));
+    assert!(!outside.iter().any(|e| e.name == "apply-to"));
+
+    // XEP-0447 SFS with aesgcm:// URL marks FileInfo.encrypted = true
+    let sfs = Element::from_xml(
+        "<file-sharing xmlns='urn:xmpp:sfs:0'>\
+            <file xmlns='urn:xmpp:file:metadata:0'><name>pic.png</name></file>\
+            <sources><url-data xmlns='http://jabber.org/protocol/url-data' target='aesgcm://files.example/pic.png#0011'/></sources>\
+         </file-sharing>",
+    )
+    .unwrap();
+    let fi = ward_xmpp::stanzas::parse_file(&sfs);
+    assert!(fi.encrypted);
+
+    // HTTP CONNECT wraps bare IPv6 literals in brackets
+    let pcfg = ward_xmpp::proxy::ProxyConfig {
+        kind: ward_xmpp::proxy::ProxyKind::Http,
+        host: "127.0.0.1".into(),
+        port: 8080,
+        user: String::new(),
+        password: String::new(),
+    };
+    let req = String::from_utf8(ward_xmpp::proxy::encode_http_connect("::1", 5222, &pcfg).unwrap()).unwrap();
+    assert!(req.starts_with("CONNECT [::1]:5222 HTTP/1.1\r\nHost: [::1]:5222\r\n"));
+
+    // URI edge cases: '=' in param key, 16-byte IV aesgcm, empty aesgcm host, 66-hex legacy OMEMO fp
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("a=b".into(), "c=d".into());
+    let built = ward_xmpp::uri::build_xmpp("alice@example.org", "message", &params, &Default::default(), &Default::default());
+    let parsed = ward_xmpp::uri::parse_xmpp(&built).unwrap();
+    assert_eq!(parsed.params.get("a=b").map(String::as_str), Some("c=d"));
+
+    let legacy_fp = format!("05{}", "ab".repeat(32));
+    let parsed_legacy = ward_xmpp::uri::parse_xmpp(&format!("xmpp:bob@example.org?omemo-sid-7={legacy_fp}")).unwrap();
+    assert_eq!(parsed_legacy.omemo.get(&7).map(String::as_str), Some(legacy_fp.as_str()));
+
+    let iv16 = [9u8; 16];
+    let key32 = [7u8; 32];
+    let link16 = ward_xmpp::uri::build_aesgcm("HTTPS://upload.example/a.bin", &iv16, &key32).unwrap();
+    let parsed16 = ward_xmpp::uri::parse_aesgcm(&link16).unwrap();
+    assert_eq!(parsed16.iv, iv16);
+    assert_eq!(parsed16.key, key32);
+    assert!(ward_xmpp::uri::parse_aesgcm("aesgcm://#0011").is_none());
 }

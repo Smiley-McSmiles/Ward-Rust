@@ -340,6 +340,10 @@ impl HistoryService {
         }
 
         if let Some(core) = self.core() {
+            let _ = core
+                .chats
+                .set_option(chat.row.id, "history_complete", serde_json::Value::Bool(false))
+                .await;
             core.e2e.history_sync(aid, true);
         }
 
@@ -396,6 +400,12 @@ impl HistoryService {
         let Some(core) = self.core() else {
             return false;
         };
+        if let Some(mx) = core.backends.get_matrix(chat.row.account_id) {
+            if !mx.online() {
+                return false;
+            }
+            return mx.backfill_room(&chat.row.jid, 100).await.unwrap_or(0) > 0;
+        }
         let Some(session) = core.sessions.get(chat.row.account_id) else {
             return false;
         };
@@ -463,6 +473,30 @@ impl HistoryService {
         }
 
         after_max > before_max
+    }
+
+    /// Run XMPP MAM catch-up on an XMPP account (1:1 account archive + joined MUC rooms)
+    /// and return the number of synced pages.
+    pub async fn sync_account(&self, account_id: i64) -> Result<usize> {
+        let Some(core) = self.core() else {
+            return Ok(0);
+        };
+        let Some(session) = core.sessions.get(account_id) else {
+            return Ok(0);
+        };
+        if !session.online() {
+            return Ok(0);
+        }
+        let mut total_pages = 0usize;
+        if self.supported(&session, None) {
+            total_pages += self.catch_up(&session, None, false).await;
+        }
+        for chat in core.chats.for_account(account_id) {
+            if chat.is_group() && chat.joined && self.supported(&session, Some(&chat.row.jid)) {
+                total_pages += self.catch_up(&session, Some(&chat.row.jid), true).await;
+            }
+        }
+        Ok(total_pages)
     }
 
     /// XEP-0441 Get MAM preferences.

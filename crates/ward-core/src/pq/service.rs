@@ -224,6 +224,11 @@ impl PqService {
         session: Option<&AccountSession>,
         publish: bool,
     ) -> Result<PublicBundle> {
+        if crate::qr::is_matrix_user_id(own_jid) {
+            return Err(CoreError::Other(
+                "Ward PQ is only used for XMPP accounts".into(),
+            ));
+        }
         let bare_own = bare_jid(own_jid);
         let storage = self.storage(account_id);
         let mut publish_needed = false;
@@ -1499,6 +1504,12 @@ impl PqService {
     }
 
     pub async fn verification_uri(&self, account_id: i64, own_jid: &str) -> Result<String> {
+        if crate::qr::is_matrix_user_id(own_jid) {
+            return Ok(crate::qr::share_account_uri(
+                ward_storage::models::Protocol::Matrix,
+                own_jid,
+            ));
+        }
         let bundle = self
             .ensure_ready(account_id, own_jid, None, false)
             .await?;
@@ -1620,51 +1631,39 @@ fn random_device_id() -> u32 {
 }
 
 pub fn split_sce_children(el: &Element) -> (Vec<Element>, Vec<Element>) {
-    let mut inside = Vec::new();
-    let mut outside = Vec::new();
-    for child in &el.children {
-        if let ward_xmpp::Node::Element(c) = child {
-            if is_sce_content_tag(&c.ns, &c.name) {
-                inside.push(c.clone());
-            } else {
-                outside.push(c.clone());
-            }
-        }
-    }
-    (inside, outside)
+    stanzas::split_content(el)
 }
 
-fn is_sce_content_tag(ns: &str, name: &str) -> bool {
+fn is_encryption_wrapper_tag(c: &Element) -> bool {
     matches!(
-        (ns, name),
-        ("jabber:client", "body")
-            | ("jabber:client", "subject")
-            | ("jabber:client", "thread")
-            | ("jabber:x:oob", "x")
-            | ("jabber:x:conference", "x")
-            | ("http://jabber.org/protocol/nick", "nick")
-            | ("http://jabber.org/protocol/chatstates", "active")
-            | ("http://jabber.org/protocol/chatstates", "composing")
-            | ("http://jabber.org/protocol/chatstates", "paused")
-            | ("http://jabber.org/protocol/chatstates", "inactive")
-            | ("http://jabber.org/protocol/chatstates", "gone")
-            | ("urn:xmpp:sfs:0", "file-sharing")
-            | ("urn:xmpp:fallback:0", "fallback")
-            | ("urn:xmpp:reply:0", "reply")
-            | ("urn:xmpp:reactions:0", "reactions")
-            | ("urn:xmpp:reference:0", "reference")
-            | ("urn:xmpp:message-correct:0", "replace")
-            | ("urn:xmpp:message-retract:1", "retract")
-            | ("urn:xmpp:message-retract:0", "retract")
-            | ("urn:xmpp:chat-markers:0", "markable")
-            | ("urn:xmpp:chat-markers:0", "displayed")
-            | ("urn:xmpp:chat-markers:0", "received")
-            | ("urn:xmpp:chat-markers:0", "acknowledged")
-            | ("urn:xmpp:spoiler:0", "spoiler")
-            | ("urn:ward:markdown:0", _)
-            | ("urn:xmpp:ward:markdown:0", _)
-            | ("urn:ward:silent:0", _)
+        (c.ns.as_str(), c.name.as_str()),
+        (NS_PQ, "encrypted")
+            | (stanzas::NS_OMEMO2, "encrypted")
+            | (stanzas::NS_OMEMO, "encrypted")
+            | (stanzas::NS_OPENPGP, "openpgp")
+            | (NS_CLIENT, "body")
+            | (NS_EME, "encryption")
     )
+}
+
+fn finalize_decrypted_message(inc: &mut IncomingMessage, inner: &Element) {
+    let outer_markdown = inc.pm.markdown;
+    let outer_hints = inc.pm.hints.clone();
+    let outer_wrapper = inc.pm.wrapper.clone();
+    let outer_stanza_ids = inc.pm.stanza_ids.clone();
+    let outer_delay = inc.pm.delay;
+
+    let mut pm = stanzas::parse_message(inner);
+    pm.markdown = pm.markdown || outer_markdown;
+    if pm.hints.is_empty() {
+        pm.hints = outer_hints;
+    }
+    pm.wrapper = outer_wrapper;
+    if pm.stanza_ids.is_empty() {
+        pm.stanza_ids = outer_stanza_ids;
+    }
+    pm.delay = pm.delay.or(outer_delay);
+    inc.pm = pm;
 }
 
 pub fn apply_sce_content_xml(
@@ -1672,25 +1671,14 @@ pub fn apply_sce_content_xml(
     mut inner: Element,
     content_xml: &[String],
 ) {
-    let outer_markdown = inc.pm.markdown;
-    let outer_hints = inc.pm.hints.clone();
-    let outer_wrapper = inc.pm.wrapper.clone();
-    let outer_stanza_ids = inc.pm.stanza_ids.clone();
-    let outer_delay = inc.pm.delay;
-
     inner.children.retain(|n| match n {
-        ward_xmpp::Node::Element(c) => {
-            !matches!(
-                (c.ns.as_str(), c.name.as_str()),
-                (NS_PQ, "encrypted") | (NS_CLIENT, "body") | (NS_EME, "encryption")
-            ) && !is_sce_content_tag(&c.ns, &c.name)
-        }
+        ward_xmpp::Node::Element(c) => !is_encryption_wrapper_tag(c) && !stanzas::is_sce_content(c),
         _ => true,
     });
     for xml in content_xml {
         match Element::from_xml(xml) {
             Ok(mut parsed_child) => {
-                if parsed_child.name == "body"
+                if matches!(parsed_child.name.as_str(), "body" | "subject" | "thread")
                     && (parsed_child.ns.is_empty() || parsed_child.ns == "urn:xmpp:sce:1")
                 {
                     parsed_child.ns = NS_CLIENT.to_string();
@@ -1702,15 +1690,67 @@ pub fn apply_sce_content_xml(
             }
         }
     }
-    let mut pm = stanzas::parse_message(&inner);
-    pm.markdown = pm.markdown || outer_markdown;
-    if pm.hints.is_empty() {
-        pm.hints = outer_hints;
+    finalize_decrypted_message(inc, &inner);
+}
+
+/// Apply decrypted Legacy OMEMO 0.3 plaintext body while preserving outer non-body
+/// extensions (`<replace>`, `<reply>`, `<fallback>`, `<spoiler>`, `<silent>`, etc.).
+pub(crate) fn apply_legacy_body(inc: &mut IncomingMessage, mut inner: Element, body_text: &str) {
+    inner.children.retain(|n| match n {
+        ward_xmpp::Node::Element(c) => !is_encryption_wrapper_tag(c),
+        _ => true,
+    });
+    inner.add_child(Element::new("body", NS_CLIENT).with_text(body_text));
+    finalize_decrypted_message(inc, &inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_legacy_body_preserves_outer_correction_reply_and_spoiler() {
+        let raw = Element::from_xml(
+            "<message xmlns='jabber:client' from='bob@example.org/phone' to='alice@example.org' type='chat' id='m2'>\
+                <encrypted xmlns='eu.siacs.conversations.axolotl'><header sid='1'/><payload>AAAA</payload></encrypted>\
+                <encryption xmlns='urn:xmpp:eme:0' namespace='eu.siacs.conversations.axolotl'/>\
+                <replace xmlns='urn:xmpp:message-correct:0' id='m1'/>\
+                <reply xmlns='urn:xmpp:reply:0' to='alice@example.org' id='orig-1'/>\
+                <spoiler xmlns='urn:xmpp:spoiler:0'>hint</spoiler>\
+                <body>fallback</body>\
+            </message>",
+        )
+        .unwrap();
+        let pm = stanzas::parse_message(&raw);
+        let mut inc = IncomingMessage::new(pm, false, "bob@example.org".into(), 1000, "live", "");
+        apply_legacy_body(&mut inc, raw, "Edited secret text");
+
+        assert_eq!(inc.pm.body.as_deref(), Some("Edited secret text"));
+        assert_eq!(inc.pm.correction_of, "m1");
+        assert_eq!(
+            inc.pm.reply_to,
+            Some(("alice@example.org".into(), "orig-1".into()))
+        );
+        assert_eq!(inc.pm.spoiler.as_deref(), Some("hint"));
+        assert!(inc.pm.omemo.is_none());
     }
-    pm.wrapper = outer_wrapper;
-    if pm.stanza_ids.is_empty() {
-        pm.stanza_ids = outer_stanza_ids;
+
+    #[test]
+    fn apply_sce_content_xml_strips_outer_spoofed_correction_and_wrappers() {
+        let raw = Element::from_xml(
+            "<message xmlns='jabber:client' from='bob@example.org/phone' to='alice@example.org' type='chat' id='m3'>\
+                <encrypted xmlns='urn:xmpp:omemo:2'><header sid='1'/><payload>AAAA</payload></encrypted>\
+                <replace xmlns='urn:xmpp:message-correct:0' id='spoofed'/>\
+                <body>fallback</body>\
+            </message>",
+        )
+        .unwrap();
+        let pm = stanzas::parse_message(&raw);
+        let mut inc = IncomingMessage::new(pm, false, "bob@example.org".into(), 1000, "live", "");
+        apply_sce_content_xml(&mut inc, raw, &["<body xmlns='jabber:client'>Real text</body>".into()]);
+
+        assert_eq!(inc.pm.body.as_deref(), Some("Real text"));
+        assert!(inc.pm.correction_of.is_empty());
+        assert!(inc.pm.omemo2.is_none());
     }
-    pm.delay = pm.delay.or(outer_delay);
-    inc.pm = pm;
 }

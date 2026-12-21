@@ -37,3 +37,4 @@ ward-xmpp.workspace = true
 ward-storage.workspace = true
 ward-markup.workspace = true
 ward-calls.workspace = true
+ward-matrix.workspace = true

@@ -27,7 +27,7 @@ use ward_xmpp::{pep, uri, Element};
 use crate::core::Core;
 use crate::models::{ChatRuntime, CoreError, CoreEvent, DeviceItem, IncomingMessage, Result};
 use crate::pep::{open_publish_options, Pep};
-use crate::pq::service::{apply_sce_content_xml, split_sce_children};
+use crate::pq::service::{apply_legacy_body, apply_sce_content_xml, split_sce_children};
 use crate::session::AccountSession;
 use crate::util::timestamp_ms;
 
@@ -290,6 +290,11 @@ impl OmemoService {
         account_id: i64,
         own_jid: &str,
     ) -> Result<Arc<OmemoManager<DbOmemoStore>>> {
+        if crate::qr::is_matrix_user_id(own_jid) {
+            return Err(CoreError::Other(
+                "OMEMO is only used for XMPP accounts".into(),
+            ));
+        }
         if let Some(existing) = self.managers.lock().await.get(&account_id).cloned() {
             return Ok(existing);
         }
@@ -785,10 +790,17 @@ impl OmemoService {
         level: TrustLevel,
     ) -> Result<()> {
         let mgr = self.ensure_manager(account_id, own_jid).await?;
-        mgr.set_trust(jid, device_id, level)?;
+        let bare = bare_jid(jid);
+        mgr.set_trust(&bare, device_id, level)?;
         self.flush_store(account_id).await?;
+        if let Ok(devs) = mgr.list_devices(&bare) {
+            let active: Vec<_> = devs.into_iter().filter(|d| d.active).collect();
+            self.devices
+                .write()
+                .unwrap()
+                .insert((account_id, bare.clone()), active);
+        }
         if level == TrustLevel::Verified {
-            let bare = bare_jid(jid);
             let ts = timestamp_ms();
             let _ = self
                 .db
@@ -800,6 +812,10 @@ impl OmemoService {
 
     pub fn describe(&self, chat: &ChatRuntime) -> (String, String) {
         let aid = chat.row.account_id;
+        let force = self
+            .core()
+            .map(|c| c.e2e.omemo_force_mode(chat))
+            .unwrap_or("");
         if chat.row.chat_type == "groupchat" {
             let recips = self
                 .core()
@@ -811,18 +827,6 @@ impl OmemoService {
                     "No other members in this group have an encryption key yet".into(),
                 );
             }
-            let force = if chat.row.encryption == "omemo2" {
-                "omemo2"
-            } else if matches!(chat.row.encryption.as_str(), "omemo" | "omemo-legacy") {
-                "omemo-legacy"
-            } else if self
-                .core()
-                .is_some_and(|c| c.e2e.preferred_protocol(chat) == "omemo-legacy")
-            {
-                "prefer-legacy"
-            } else {
-                ""
-            };
             let ver = self.choose_send_version(aid, &recips, force, true);
             let label = match ver {
                 OmemoVersion::Legacy => "Encrypted end-to-end with OMEMO (legacy)",
@@ -836,18 +840,6 @@ impl OmemoService {
                 "This contact has no OMEMO devices yet".into(),
             );
         }
-        let force = if chat.row.encryption == "omemo2" {
-            "omemo2"
-        } else if matches!(chat.row.encryption.as_str(), "omemo" | "omemo-legacy") {
-            "omemo-legacy"
-        } else if self
-            .core()
-            .is_some_and(|c| c.e2e.preferred_protocol(chat) == "omemo-legacy")
-        {
-            "prefer-legacy"
-        } else {
-            ""
-        };
         let ver = self.choose_send_version(aid, std::slice::from_ref(&chat.row.jid), force, true);
         let label = match ver {
             OmemoVersion::Legacy => "Encrypted end-to-end with OMEMO (legacy)",
@@ -1088,9 +1080,16 @@ impl OmemoService {
         out.add_child(enc_el);
         if version == OmemoVersion::Legacy {
             for child in &inside {
-                if child.name != "body" {
-                    out.add_child(child.clone());
+                if child.name == "body" {
+                    continue;
                 }
+                // Defense-in-depth: never leak aesgcm:// encryption keys outside Legacy OMEMO.
+                if matches!(child.ns.as_str(), stanzas::NS_OOB | stanzas::NS_SFS)
+                    && child.to_xml().to_ascii_lowercase().contains("aesgcm://")
+                {
+                    continue;
+                }
+                out.add_child(child.clone());
             }
         }
         stanzas::add_eme(
@@ -1240,8 +1239,7 @@ impl OmemoService {
                     }
                 } else {
                     let body_txt = String::from_utf8_lossy(&dec.plaintext).into_owned();
-                    let body_el = Element::new("body", NS_CLIENT).with_text(body_txt);
-                    apply_sce_content_xml(inc, inner.clone(), &[body_el.to_xml()]);
+                    apply_legacy_body(inc, inner.clone(), &body_txt);
                 }
             }
             Err(OmemoError::NotForThisDevice) => {
@@ -1470,6 +1468,12 @@ impl OmemoService {
     }
 
     pub async fn verification_uri(&self, account_id: i64, own_jid: &str) -> Result<String> {
+        if crate::qr::is_matrix_user_id(own_jid) {
+            return Ok(crate::qr::share_account_uri(
+                ward_storage::models::Protocol::Matrix,
+                own_jid,
+            ));
+        }
         let mgr = self.ensure_manager(account_id, own_jid).await?;
         let did = mgr.own_device_id(OmemoVersion::Omemo2)?;
         let fp = mgr.own_fingerprint(OmemoVersion::Omemo2)?;
@@ -1492,6 +1496,7 @@ impl OmemoService {
         let devs = mgr.list_devices(&bare)?;
         let mut matched = 0usize;
         let mut total = 0usize;
+        let mut verified_ids = Vec::new();
         for (did, fp) in &parsed.omemo {
             total += 1;
             if devs
@@ -1499,6 +1504,7 @@ impl OmemoService {
                 .any(|d| d.device_id == *did && d.fingerprint.eq_ignore_ascii_case(fp))
             {
                 mgr.set_trust(&bare, *did, TrustLevel::Verified)?;
+                verified_ids.push(*did);
                 matched += 1;
             }
         }
@@ -1512,11 +1518,29 @@ impl OmemoService {
                     .any(|d| d.device_id == did && d.fingerprint.eq_ignore_ascii_case(fp))
                 {
                     mgr.set_trust(&bare, did, TrustLevel::Verified)?;
+                    verified_ids.push(did);
                     matched += 1;
                 }
             }
         }
         self.flush_store(account_id).await?;
+        if !verified_ids.is_empty() {
+            if let Ok(updated_devs) = mgr.list_devices(&bare) {
+                let active: Vec<_> = updated_devs.into_iter().filter(|d| d.active).collect();
+                self.devices
+                    .write()
+                    .unwrap()
+                    .insert((account_id, bare.clone()), active);
+            }
+            let ts = timestamp_ms();
+            for did in verified_ids {
+                let b = bare.clone();
+                let _ = self
+                    .db
+                    .run(move |db| db.omemo_set_verified(account_id, &b, did as i64, Some(ts)))
+                    .await;
+            }
+        }
         Ok((matched, total))
     }
 

@@ -37,6 +37,7 @@ fn status_icon_spec(st: i32) -> Option<(&'static str, &'static str)> {
 fn enc_display_name(enc: &str) -> &str {
     match enc {
         "pq" => "PQ",
+        "matrix_e2ee" => "Matrix E2EE",
         "omemo2" => "OMEMO 2",
         "omemo" => "OMEMO",
         "pgp" => "OpenPGP",
@@ -87,6 +88,10 @@ pub trait RowHost: 'static {
     fn on_layout_changing(&self);
     fn on_queue_settle_bottom(&self);
     fn is_sticking(&self) -> bool;
+    fn on_open_thread(&self, thread_root_id: &str);
+    fn on_vote_poll(&self, m: &MessageView, answer_id: &str);
+    fn on_close_poll(&self, m: &MessageView);
+    fn read_receipts_for(&self, event_id: &str) -> Vec<ward_storage::MatrixReadReceiptRow>;
 }
 
 pub struct MessageRow {
@@ -96,6 +101,7 @@ pub struct MessageRow {
     pub row: gtk::Box,
     msg: RefCell<Option<MessageView>>,
     expanded: Cell<bool>,
+    avatar: RefCell<Option<widgets::Avatar>>,
     time_hover: RefCell<Option<gtk::Label>>,
     lock_icon: RefCell<Option<gtk::Image>>,
     status_icons: RefCell<HashMap<i32, gtk::Image>>,
@@ -128,6 +134,7 @@ impl MessageRow {
             row: row.clone(),
             msg: RefCell::new(None),
             expanded: Cell::new(false),
+            avatar: RefCell::new(None),
             time_hover: RefCell::new(None),
             lock_icon: RefCell::new(None),
             status_icons: RefCell::new(HashMap::new()),
@@ -219,6 +226,7 @@ impl MessageRow {
     pub fn unbind(&self) {
         self.clear_focus_if_inside();
         self.expanded.set(false);
+        *self.avatar.borrow_mut() = None;
         *self.time_hover.borrow_mut() = None;
         *self.lock_icon.borrow_mut() = None;
         self.status_icons.borrow_mut().clear();
@@ -501,7 +509,7 @@ impl MessageRow {
             enc = fallback_enc;
         }
         match enc {
-            "pq" | "pqxdh" | "spqr" => "enc-pq",
+            "pq" | "pqxdh" | "spqr" | "matrix_e2ee" => "enc-pq",
             "omemo" | "omemo2" | "omemo-legacy" => "enc-omemo",
             _ => "enc-plain",
         }
@@ -518,6 +526,18 @@ impl MessageRow {
         }
     }
 
+    pub fn refresh_avatar(&self) {
+        let Some(ref av) = *self.avatar.borrow() else {
+            return;
+        };
+        let Some(ref m) = *self.msg.borrow() else {
+            return;
+        };
+        let name = self.host.display_name(m);
+        let av_path = self.host.avatar_path(m);
+        av.update(&name, &av_path, None);
+    }
+
     fn clear_box(bx: &gtk::Box) {
         while let Some(ch) = bx.first_child() {
             bx.remove(&ch);
@@ -530,6 +550,7 @@ impl MessageRow {
         self.clear_focus_if_inside();
         Self::clear_box(&self.separator);
         Self::clear_box(&self.row);
+        *self.avatar.borrow_mut() = None;
         *self.time_hover.borrow_mut() = None;
         *self.lock_icon.borrow_mut() = None;
         self.status_icons.borrow_mut().clear();
@@ -564,15 +585,37 @@ impl MessageRow {
             self.separator.append(&line);
         }
 
-        if m.row.kind == "status" {
-            self.row.append(
-                &gtk::Label::builder()
-                    .label(&m.row.body)
-                    .css_classes(["status-line"])
+        if m.row.kind == "status" || m.row.kind == "system" {
+            let show_state = self
+                .host
+                .ctx()
+                .core
+                .settings
+                .get_bool("chats.show_matrix_state_events");
+            if m.row.kind == "system" && !show_state {
+                let exp = gtk::Expander::builder()
+                    .label("Room state event (hidden)")
+                    .css_classes(["caption", "dim-label"])
                     .hexpand(true)
-                    .wrap(true)
-                    .build(),
-            );
+                    .build();
+                exp.set_child(Some(
+                    &gtk::Label::builder()
+                        .label(&m.row.body)
+                        .css_classes(["status-line"])
+                        .wrap(true)
+                        .build(),
+                ));
+                self.row.append(&exp);
+            } else {
+                self.row.append(
+                    &gtk::Label::builder()
+                        .label(&m.row.body)
+                        .css_classes(["status-line"])
+                        .hexpand(true)
+                        .wrap(true)
+                        .build(),
+                );
+            }
             return;
         }
         if m.row.kind == "call" {
@@ -619,6 +662,7 @@ impl MessageRow {
                 av.widget().set_valign(gtk::Align::Start);
                 av.widget().set_margin_top(2);
                 self.row.append(av.widget());
+                *self.avatar.borrow_mut() = Some(av);
             } else {
                 let ts_pref = settings.get_str("appearance.timestamps");
                 let spacer = gtk::Label::builder()
@@ -680,9 +724,21 @@ impl MessageRow {
             for att in &m.attachments {
                 col.append(&self.build_attachment(m, att));
             }
+            if let Some(loc_card) = self.build_location_card(m) {
+                col.append(&loc_card);
+            }
+            if let Some(url_card) = self.build_url_preview_card(m) {
+                col.append(&url_card);
+            }
+        }
+        if let Some(thread_bar) = self.build_thread_summary_bar(m) {
+            col.append(&thread_bar);
         }
         if !m.reactions.is_empty() {
             col.append(&self.build_reactions(m));
+        }
+        if let Some(receipts_row) = self.build_read_receipts_row(m) {
+            col.append(&receipts_row);
         }
         if m.row.status == message_status::FAILED && outgoing {
             col.append(&self.build_failed(m));
@@ -731,6 +787,9 @@ impl MessageRow {
             for att in &m.attachments {
                 self.row.append(&self.build_attachment(m, att));
             }
+        }
+        if m.row.status == message_status::FAILED && m.row.direction == 1 {
+            self.row.append(&self.build_failed(m));
         }
     }
 
@@ -800,6 +859,34 @@ impl MessageRow {
             self.apply_lock_icon(&icon, m);
             *self.lock_icon.borrow_mut() = Some(icon.clone());
             bx.append(&icon);
+        }
+
+        if m.row.encryption == "matrix_e2ee" && !m.row.trust_at_receipt.is_empty() {
+            let (s_icon, s_css, s_tip) = match m.row.trust_at_receipt.as_str() {
+                "verified" => (
+                    "ward-shield-verified-symbolic",
+                    "trust-verified",
+                    "Sender verified (MSC4153)",
+                ),
+                "identity_changed" | "distrusted" => (
+                    "ward-shield-off-symbolic",
+                    "trust-distrusted",
+                    "Sender identity changed / untrusted",
+                ),
+                _ => (
+                    "ward-shield-warning-symbolic",
+                    "trust-undecided",
+                    "Sender unverified",
+                ),
+            };
+            bx.append(
+                &gtk::Image::builder()
+                    .icon_name(s_icon)
+                    .pixel_size(13)
+                    .css_classes([s_css])
+                    .tooltip_text(s_tip)
+                    .build(),
+            );
         }
 
         if silent {
@@ -906,6 +993,18 @@ impl MessageRow {
         let host = Rc::clone(&self.host);
         let target = m.reply_target;
         let r_ref = m.row.reply_to.clone();
+        if m.reply_preview.is_empty()
+            && target == 0
+            && !r_ref.is_empty()
+            && let Some(ch) = self.host.chat()
+            && let Some(mx) = self.host.ctx().core.backends.get_matrix(ch.row.account_id)
+        {
+            let rid = ch.row.jid.clone();
+            let eid = r_ref.clone();
+            self.host.ctx().spawn_detached(async move {
+                let _ = mx.fetch_room_event_into_chat(&rid, &eid).await;
+            });
+        }
         btn.connect_clicked(move |_| host.on_jump_to(target, &r_ref));
         btn.upcast()
     }
@@ -1015,7 +1114,10 @@ impl MessageRow {
             );
         }
 
-        let decrypt_err = if !m.row.error.is_empty() && m.row.body.is_empty() {
+        // Outgoing failed messages/attachments already render `m.row.error` once next
+        // to the Retry button via `build_failed`, so avoid duplicating it above the card.
+        let outgoing_failed = m.row.status == message_status::FAILED && m.row.direction == 1;
+        let decrypt_err = if !m.row.error.is_empty() && m.row.body.is_empty() && !outgoing_failed {
             m.row.error.clone()
         } else {
             m.row
@@ -1040,8 +1142,236 @@ impl MessageRow {
         // Strip redundant attachment URLs (e.g. `aesgcm://...` or upload URLs from
         // older DB rows) so media bubbles show only the preview + optional caption.
         let visible_body = display_body_for_message(m);
-        if visible_body.trim().is_empty() {
+        if visible_body.trim().is_empty() && m.row.extra.get("poll").is_none() {
             return None;
+        }
+
+        // Thread badge if this message belongs to a Matrix thread
+        let wrap_with_thread = |inner: gtk::Widget| -> gtk::Widget {
+            if m.row.thread_root_id.is_empty() {
+                return inner;
+            }
+            let bx = gtk::Box::new(gtk::Orientation::Vertical, 3);
+            let pill = gtk::Label::builder()
+                .label("Thread reply")
+                .xalign(0.0)
+                .css_classes(["caption", "dim-label"])
+                .build();
+            bx.append(&pill);
+            bx.append(&inner);
+            bx.upcast()
+        };
+
+        // Matrix Poll widget (MSC3381)
+        if let Some(poll) = m.row.extra.get("poll") {
+            let question = poll
+                .get("question")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Poll");
+            let kind = poll
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("disclosed");
+            let tally = poll.get("tally");
+            let closed = poll
+                .get("closed")
+                .and_then(|v| v.as_bool())
+                .or_else(|| tally.and_then(|t| t.get("closed")).and_then(|v| v.as_bool()))
+                .unwrap_or(false);
+            let total_voters = tally
+                .and_then(|t| t.get("total_voters"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let counts = tally.and_then(|t| t.get("counts")).and_then(|v| v.as_object());
+            let own_uid = self
+                .host
+                .chat()
+                .and_then(|c| self.host.ctx().core.backends.get_matrix(c.row.account_id))
+                .and_then(|mx| mx.own_user_id())
+                .unwrap_or_default();
+            let own_votes: Vec<String> = tally
+                .and_then(|t| t.get("voter_selections"))
+                .and_then(|v| v.get(&own_uid))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let card = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(6)
+                .css_classes(["card"])
+                .margin_top(2)
+                .margin_bottom(2)
+                .build();
+            let q_lbl = gtk::Label::builder()
+                .label(question)
+                .xalign(0.0)
+                .wrap(true)
+                .css_classes(["heading"])
+                .margin_start(8)
+                .margin_end(8)
+                .margin_top(8)
+                .build();
+            card.append(&q_lbl);
+
+            let show_counts = kind != "undisclosed" || closed;
+
+            if let Some(answers) = poll.get("answers").and_then(|v| v.as_array()) {
+                for ans in answers {
+                    let ans_id = ans.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let ans_text = ans.get("text").and_then(|v| v.as_str()).unwrap_or(ans_id);
+                    let cnt = counts
+                        .and_then(|c| c.get(ans_id))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    let is_mine = own_votes.iter().any(|v| v == ans_id);
+
+                    let opt_box = gtk::Box::builder()
+                        .orientation(gtk::Orientation::Vertical)
+                        .spacing(2)
+                        .margin_start(8)
+                        .margin_end(8)
+                        .build();
+                    let btn_lbl = if show_counts {
+                        let check = if is_mine { "✓ " } else { "" };
+                        format!("{check}{ans_text}  ({cnt})")
+                    } else {
+                        let check = if is_mine { "✓ " } else { "" };
+                        format!("{check}{ans_text}")
+                    };
+                    let btn = gtk::Button::builder()
+                        .label(&btn_lbl)
+                        .sensitive(!closed)
+                        .css_classes(if is_mine {
+                            vec!["suggested-action"]
+                        } else {
+                            vec!["flat"]
+                        })
+                        .build();
+                    let host_c = Rc::clone(&self.host);
+                    let msg_c = m.clone();
+                    let aid_s = ans_id.to_string();
+                    btn.connect_clicked(move |_| {
+                        host_c.on_vote_poll(&msg_c, &aid_s);
+                    });
+                    opt_box.append(&btn);
+
+                    if show_counts {
+                        let frac = if total_voters > 0 {
+                            (cnt as f64 / total_voters as f64).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let bar = gtk::ProgressBar::builder()
+                            .fraction(frac)
+                            .show_text(false)
+                            .build();
+                        opt_box.append(&bar);
+                    }
+                    card.append(&opt_box);
+                }
+            }
+
+            let footer = gtk::Box::builder()
+                .spacing(8)
+                .margin_start(8)
+                .margin_end(8)
+                .margin_bottom(6)
+                .build();
+            let status_txt = if closed {
+                format!("Poll ended · {total_voters} votes")
+            } else if kind == "undisclosed" {
+                format!("Undisclosed poll · {total_voters} votes")
+            } else {
+                format!("{total_voters} votes")
+            };
+            footer.append(
+                &gtk::Label::builder()
+                    .label(&status_txt)
+                    .xalign(0.0)
+                    .hexpand(true)
+                    .css_classes(["caption", "dim-label"])
+                    .build(),
+            );
+            if !closed && m.row.direction == 1 {
+                let close_btn = gtk::Button::builder()
+                    .label("Close Poll")
+                    .css_classes(["flat", "destructive-action", "caption"])
+                    .build();
+                let host_c = Rc::clone(&self.host);
+                let msg_c = m.clone();
+                close_btn.connect_clicked(move |_| {
+                    host_c.on_close_poll(&msg_c);
+                });
+                footer.append(&close_btn);
+            }
+            card.append(&footer);
+            return Some(wrap_with_thread(card.upcast()));
+        }
+
+        // Matrix rich HTML (`formatted_body`)
+        if let Some(fmt_html) = m.row.extra.get("formatted_body").and_then(|v| v.as_str())
+            && !fmt_html.trim().is_empty()
+        {
+            let bx = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let renderer = Renderer::new(
+                dark,
+                false,
+                Some({
+                    let host = Rc::clone(&self.host);
+                    Rc::new(move |uri, txt| host.on_link(uri, txt))
+                }),
+                Some({
+                    let host = Rc::clone(&self.host);
+                    Rc::new(move |code| host.on_code_copy(code))
+                }),
+                None,
+            );
+            renderer.render_matrix_html_into(&bx, fmt_html);
+            if bx.first_child().is_some() {
+                return Some(wrap_with_thread(bx.upcast()));
+            }
+        }
+
+        // Matrix Spoiler reveal (`||spoiler||` or `[spoiler]...[/spoiler]` or `data-mx-spoiler`)
+        if let Some((reason, hidden)) = parse_spoiler(&visible_body) {
+            let bx = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let rev = gtk::Revealer::builder()
+                .transition_type(gtk::RevealerTransitionType::SlideDown)
+                .reveal_child(false)
+                .build();
+            let hidden_lbl = gtk::Label::builder()
+                .label(&hidden)
+                .xalign(0.0)
+                .wrap(true)
+                .selectable(true)
+                .css_classes(["message-text"])
+                .build();
+            rev.set_child(Some(&hidden_lbl));
+            let btn_label = if reason.is_empty() {
+                "Reveal spoiler".to_string()
+            } else {
+                format!("Reveal spoiler ({reason})")
+            };
+            let btn = gtk::Button::builder()
+                .label(&btn_label)
+                .halign(gtk::Align::Start)
+                .css_classes(["pill"])
+                .build();
+            let rev_c = rev.clone();
+            let btn_c = btn.clone();
+            btn.connect_clicked(move |_| {
+                let next = !rev_c.reveals_child();
+                rev_c.set_reveal_child(next);
+                btn_c.set_label(if next { "Hide spoiler" } else { &btn_label });
+            });
+            bx.append(&btn);
+            bx.append(&rev);
+            return Some(wrap_with_thread(bx.upcast()));
         }
 
         let action = m.row.kind == "me" || is_me_action(&visible_body).is_some();
@@ -1124,7 +1454,7 @@ impl MessageRow {
                 .css_classes(["spoiler-hint"])
                 .child(&w)
                 .build();
-            return Some(exp.upcast());
+            return Some(wrap_with_thread(exp.upcast()));
         }
 
         let limit = settings.get_i64("chats.collapse_after").max(0) as usize;
@@ -1177,10 +1507,10 @@ impl MessageRow {
                 });
                 bx.append(&less);
             }
-            return Some(bx.upcast());
+            return Some(wrap_with_thread(bx.upcast()));
         }
 
-        Some(w)
+        Some(wrap_with_thread(w))
     }
 
     fn build_attachment(self: &Rc<Self>, m: &MessageView, att: &AttachmentRow) -> gtk::Widget {
@@ -1194,20 +1524,38 @@ impl MessageRow {
             .then(|| PathBuf::from(&att.local_path));
 
         if is_image && (local.is_some() || thumb.is_some()) {
+            let is_sticker = m.row.kind == "sticker"
+                || m.row
+                    .extra
+                    .get("sticker")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
             let img_path = local.clone().or_else(|| thumb.clone()).unwrap();
             let cached = widgets::cached_texture(&img_path, widgets::IMAGE_PIXELS);
             let pic = gtk::Picture::new();
             pic.set_can_shrink(true);
             pic.set_content_fit(gtk::ContentFit::Contain);
-            let w = att.width.unwrap_or(360).max(1) as f64;
-            let h = att.height.unwrap_or(240).max(1) as f64;
-            let scale = (440.0 / w).min(320.0 / h).min(1.0);
+            let w = att.width.unwrap_or(if is_sticker { 180 } else { 360 }).max(1) as f64;
+            let h = att.height.unwrap_or(if is_sticker { 180 } else { 240 }).max(1) as f64;
+            let max_w = if is_sticker { 200.0 } else { 440.0 };
+            let max_h = if is_sticker { 200.0 } else { 320.0 };
+            let scale = (max_w / w).min(max_h / h).min(1.0);
             pic.set_size_request((w * scale).max(80.0) as i32, (h * scale).max(60.0) as i32);
-            pic.add_css_class("attachment-image");
+            if !is_sticker {
+                pic.add_css_class("attachment-image");
+            }
 
             if let Some(ref tex) = cached {
                 pic.set_paintable(Some(tex));
             } else {
+                if let Some(bh) = att
+                    .thumbnail
+                    .strip_prefix("blurhash:")
+                    .or_else(|| m.row.extra.get("blurhash").and_then(|v| v.as_str()))
+                    && let Some(bh_tex) = widgets::decode_blurhash_texture(bh, 32, 32)
+                {
+                    pic.set_paintable(Some(&bh_tex));
+                }
                 let rw = Rc::downgrade(self);
                 let pw = pic.downgrade();
                 let expected_id = m.row.id;
@@ -1415,6 +1763,261 @@ impl MessageRow {
         bx.upcast()
     }
 
+    fn build_thread_summary_bar(&self, m: &MessageView) -> Option<gtk::Widget> {
+        let count = m
+            .row
+            .extra
+            .get("thread_reply_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if count == 0 {
+            return None;
+        }
+        let root_id = m.row.stanza_id.as_deref().or(m.row.msg_id.as_deref())?;
+        let label = format!(
+            "{count} {} →",
+            if count == 1 { "reply" } else { "replies" }
+        );
+        let btn = gtk::Button::builder()
+            .label(&label)
+            .halign(gtk::Align::Start)
+            .css_classes(["flat", "pill", "caption", "accent"])
+            .build();
+        let host = Rc::clone(&self.host);
+        let rid = root_id.to_string();
+        btn.connect_clicked(move |_| host.on_open_thread(&rid));
+        Some(btn.upcast())
+    }
+
+    fn build_read_receipts_row(&self, m: &MessageView) -> Option<gtk::Widget> {
+        let ev_id = m.row.stanza_id.as_deref()?;
+        let receipts = self.host.read_receipts_for(ev_id);
+        if receipts.is_empty() {
+            return None;
+        }
+        let bx = gtk::Box::builder()
+            .spacing(3)
+            .halign(gtk::Align::End)
+            .margin_top(2)
+            .build();
+        for r in receipts.iter().take(6) {
+            let av = widgets::Avatar::new(16, &r.user_id, "", None);
+            av.widget()
+                .set_tooltip_text(Some(&format!("Read by {}", r.user_id)));
+            bx.append(av.widget());
+        }
+        if receipts.len() > 6 {
+            bx.append(
+                &gtk::Label::builder()
+                    .label(&format!("+{}", receipts.len() - 6))
+                    .css_classes(["caption", "dim-label"])
+                    .build(),
+            );
+        }
+        Some(bx.upcast())
+    }
+
+    fn build_location_card(&self, m: &MessageView) -> Option<gtk::Widget> {
+        let geo = m
+            .row
+            .extra
+            .get("location")
+            .and_then(|v| v.get("geo_uri"))
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                m.row
+                    .body
+                    .split_whitespace()
+                    .find(|w| w.starts_with("geo:"))
+                    .map(|w| w.trim_matches(|c| c == '(' || c == ')').to_string())
+            })?;
+        let coords = geo.strip_prefix("geo:")?;
+        let coords_only = coords.split(';').next().unwrap_or(coords);
+        let (lat_s, lon_s) = coords_only.split_once(',')?;
+        let lat: f64 = lat_s.trim().parse().ok()?;
+        let lon: f64 = lon_s.trim().parse().ok()?;
+
+        let card = gtk::Box::builder()
+            .spacing(8)
+            .css_classes(["card"])
+            .margin_top(2)
+            .margin_bottom(2)
+            .build();
+        let inner = gtk::Box::builder()
+            .spacing(8)
+            .margin_start(10)
+            .margin_end(10)
+            .margin_top(8)
+            .margin_bottom(8)
+            .build();
+        inner.append(&gtk::Image::from_icon_name("mark-location-symbolic"));
+        let txt = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .hexpand(true)
+            .build();
+        txt.append(
+            &gtk::Label::builder()
+                .label("Shared Location")
+                .xalign(0.0)
+                .css_classes(["heading", "caption"])
+                .build(),
+        );
+        txt.append(
+            &gtk::Label::builder()
+                .label(&format!("{lat:.5}, {lon:.5}"))
+                .xalign(0.0)
+                .css_classes(["dim-label", "caption"])
+                .build(),
+        );
+        inner.append(&txt);
+        let open = gtk::Button::builder()
+            .label("Open Map")
+            .css_classes(["flat", "caption"])
+            .build();
+        let map_url = format!(
+            "https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=16/{lat}/{lon}"
+        );
+        let host = Rc::clone(&self.host);
+        open.connect_clicked(move |_| {
+            let _ = host.on_link(&map_url, "Open Map");
+        });
+        inner.append(&open);
+        card.append(&inner);
+        Some(card.upcast())
+    }
+
+    fn build_url_preview_card(self: &Rc<Self>, m: &MessageView) -> Option<gtk::Widget> {
+        if !self
+            .host
+            .ctx()
+            .core
+            .settings
+            .get_bool("chats.matrix_url_previews")
+        {
+            return None;
+        }
+        let chat = self.host.chat()?;
+        let mx = self.host.ctx().core.backends.get_matrix(chat.row.account_id)?;
+        let url = m
+            .row
+            .body
+            .split_whitespace()
+            .find(|w| w.starts_with("https://") || w.starts_with("http://"))?
+            .trim_end_matches(|c: char| matches!(c, ')' | ']' | ',' | '.'))
+            .to_string();
+
+        let cached = URL_PREVIEW_CACHE.with(|c| c.borrow().get(&url).cloned());
+        if let Some(None) = cached {
+            return None;
+        }
+
+        let card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .css_classes(["card"])
+            .margin_top(4)
+            .build();
+        let inner = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .margin_start(10)
+            .margin_end(10)
+            .margin_top(6)
+            .margin_bottom(6)
+            .build();
+        card.append(&inner);
+
+        let populate = |bx: &gtk::Box, p: &ward_matrix::media::UrlPreviewResponse| {
+            if let Some(ref title) = p.title
+                && !title.is_empty()
+            {
+                bx.append(
+                    &gtk::Label::builder()
+                        .label(title)
+                        .xalign(0.0)
+                        .css_classes(["heading", "caption"])
+                        .wrap(true)
+                        .lines(2)
+                        .ellipsize(pango::EllipsizeMode::End)
+                        .build(),
+                );
+            }
+            if let Some(ref desc) = p.description
+                && !desc.is_empty()
+            {
+                bx.append(
+                    &gtk::Label::builder()
+                        .label(desc)
+                        .xalign(0.0)
+                        .css_classes(["caption", "dim-label"])
+                        .wrap(true)
+                        .lines(2)
+                        .ellipsize(pango::EllipsizeMode::End)
+                        .build(),
+                );
+            }
+        };
+
+        if let Some(Some(prev)) = cached {
+            if prev.title.is_none() && prev.description.is_none() {
+                return None;
+            }
+            populate(&inner, &prev);
+            return Some(card.upcast());
+        }
+
+        card.set_visible(false);
+        let card_w = card.downgrade();
+        let inner_w = inner.downgrade();
+        let url_c = url.clone();
+        self.host.ctx().spawn_bg(
+            async move {
+                let res = mx.preview_url(&url_c, None).await.ok();
+                (url_c, res)
+            },
+            move |(url_c, res)| {
+                URL_PREVIEW_CACHE.with(|c| {
+                    c.borrow_mut().insert(url_c, res.clone());
+                });
+                if let (Some(p), Some(cw), Some(iw)) = (res, card_w.upgrade(), inner_w.upgrade())
+                    && (p.title.is_some() || p.description.is_some())
+                {
+                    if let Some(ref title) = p.title
+                        && !title.is_empty()
+                    {
+                        iw.append(
+                            &gtk::Label::builder()
+                                .label(title)
+                                .xalign(0.0)
+                                .css_classes(["heading", "caption"])
+                                .wrap(true)
+                                .lines(2)
+                                .ellipsize(pango::EllipsizeMode::End)
+                                .build(),
+                        );
+                    }
+                    if let Some(ref desc) = p.description
+                        && !desc.is_empty()
+                    {
+                        iw.append(
+                            &gtk::Label::builder()
+                                .label(desc)
+                                .xalign(0.0)
+                                .css_classes(["caption", "dim-label"])
+                                .wrap(true)
+                                .lines(2)
+                                .ellipsize(pango::EllipsizeMode::End)
+                                .build(),
+                        );
+                    }
+                    cw.set_visible(true);
+                }
+            },
+        );
+        Some(card.upcast())
+    }
+
     fn hover(self: &Rc<Self>, inside: bool) {
         self.host.on_row_hover(self, inside);
         if let Some(ref lbl) = *self.time_hover.borrow()
@@ -1423,6 +2026,11 @@ impl MessageRow {
             lbl.set_opacity(if inside { 1.0 } else { 0.0 });
         }
     }
+}
+
+thread_local! {
+    static URL_PREVIEW_CACHE: RefCell<HashMap<String, Option<ward_matrix::media::UrlPreviewResponse>>> =
+        RefCell::new(HashMap::new());
 }
 
 /// Extract selected text from any `gtk::Label` or `gtk::TextView` inside `widget`
@@ -1457,6 +2065,29 @@ pub fn selected_text(widget: &gtk::Widget) -> String {
         child = c.next_sibling();
     }
     parts.join("\n")
+}
+
+fn parse_spoiler(body: &str) -> Option<(String, String)> {
+    let trimmed = body.trim();
+    if let Some(rest) = trimmed.strip_prefix("||")
+        && let Some(inner) = rest.strip_suffix("||")
+        && !inner.is_empty()
+    {
+        return Some((String::new(), inner.to_string()));
+    }
+    if let Some(rest) = trimmed.strip_prefix("[spoiler]")
+        && let Some(inner) = rest.strip_suffix("[/spoiler]")
+        && !inner.is_empty()
+    {
+        return Some((String::new(), inner.to_string()));
+    }
+    if trimmed.contains("data-mx-spoiler") {
+        let stripped = trimmed
+            .replace("<span data-mx-spoiler>", "")
+            .replace("</span>", "");
+        return Some(("Matrix spoiler".to_string(), stripped));
+    }
+    None
 }
 
 fn display_body_for_message(m: &MessageView) -> String {

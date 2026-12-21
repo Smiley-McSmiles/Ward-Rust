@@ -25,6 +25,8 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub enum BridgeError {
     #[error("core error: {0}")]
     Core(#[from] ward_core::CoreError),
+    #[error("matrix error: {0}")]
+    Matrix(#[from] ward_matrix::MatrixError),
     #[error("storage error: {0}")]
     Storage(#[from] ward_storage::StorageError),
     #[error("I/O error: {0}")]

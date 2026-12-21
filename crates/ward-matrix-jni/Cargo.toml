@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "ward-matrix-jni"
+version = "1.2.0"
+edition = "2024"
+license = "MIT"
+description = "JNI bridge exposing ward-matrix and SQLite E2EE persistence to Ward Android"
+
+[lib]
+name = "ward_matrix_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ward-matrix = { path = "../ward-matrix" }
+jni = "0.21"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rusqlite = { version = "0.43", features = ["bundled", "modern_sqlite"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tracing = "0.1"
+base64 = "0.23.1"
+getrandom = { version = "0.4.3", features = ["sys_rng"] }
+url = "2.5"
+uuid = { version = "1.29", features = ["v4"] }

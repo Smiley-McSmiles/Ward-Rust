@@ -68,6 +68,13 @@ pub fn features() -> Vec<FeatureReport> {
             required: true,
         },
         FeatureReport {
+            key: "matrix",
+            title: "Matrix Client-Server & Olm/Megolm E2EE (ward-matrix / vodozemac)",
+            available: true,
+            detail: "pure Rust".to_string(),
+            required: true,
+        },
+        FeatureReport {
             key: "markup",
             title: "Markdown, XEP-0393 & LaTeX math (ward-markup)",
             available: true,
@@ -106,7 +113,7 @@ pub fn features() -> Vec<FeatureReport> {
             key: "calls",
             title: "Audio & video calls (ward-calls / str0m WebRTC)",
             available: true,
-            detail: "pure Rust ICE/DTLS/SRTP".to_string(),
+            detail: "pure Rust Jingle, Matrix VoIP & MatrixRTC".to_string(),
             required: false,
         },
         FeatureReport {

@@ -2,6 +2,25 @@
 
 All notable changes to **Ward-Rust** (`https://github.com/smiley-mcsmiles/Ward-Rust`) are documented in this file.
 
+## v1.2.0 (2026-12-20)
+
+- **Full Matrix Protocol Support & Dual-Protocol Architecture (`ward-matrix` + `ward-matrix-jni`)**:
+  - Built a lean, custom pure-Rust `ward-matrix` crate implementing Matrix Client-Server API (v1.1–v1.16), Sliding Sync (MSC4186) with automatic Sync v3 fallback, `.well-known` discovery, Password / SSO / OIDC-MAS (MSC3861) authentication with rotating refresh tokens, and unified `AccountBackend` routing so XMPP and Matrix accounts run side-by-side.
+  - Added `ward-matrix-jni` so Ward-Android shares the exact same Rust `ward-matrix` + `vodozemac` E2EE engine over JNI.
+- **Matrix End-to-End Encryption (`vodozemac`)**:
+  - Implemented Olm & Megolm E2EE with SQLite persistence, permanent fail-closed encryption for encrypted rooms (including encrypted edits and outer `m.relates_to` per Matrix CS §13.2.1), Cross-Signing (MSK/SSK/USK), SSSS Recovery Key generation/unlock & encrypted room-key Backup/Restore, interactive SAS Emoji & QR device verification, and unverified login alerts.
+- **Element Feature Parity & Unified UI**:
+  - **Groups & Spaces**: Dual-purpose Groups & Spaces sidebar navigation, Space hierarchy, room directory search, join/knock/leave, room upgrades/tombstones, and alias/visibility management.
+  - **Rich Messaging & Views**: Matrix Threads (`m.thread`), Polls (`m.poll.*` / MSC3381), Pinned Messages (`m.room.pinned_events`), Spoilers, Stickers, Locations, Link Previews (`preview_url`), Custom Emotes, Authenticated Media, Room Tags (`m.favourite`, `m.lowpriority`), Marked Unread (`m.marked_unread`), Per-Room Push Rules & Keyword rules, and a populated Room Members panel with right-click context actions (PM, mention, invite, moderate).
+  - **Moderation, DevTools & Account Customization**: Interactive Power Levels & Server ACLs, Room Inspector, Matrix DevTools (raw event JSON inspection & state/timeline event sending), custom Matrix Account Settings (hiding XMPP-only options), and per-account color pickers (blue for encrypted Matrix / Ward PQ, green for OMEMO, red for unencrypted).
+- **Matrix VoIP v1 & MatrixRTC / LiveKit SFU**:
+  - Added 1:1 Matrix VoIP (`m.call.*`) and group MatrixRTC / LiveKit SFU calls using Ward's pure-Rust `str0m` WebRTC stack.
+- **Matrix Server Administration & Dual-Protocol AI Bridge / MCP**:
+  - Added Matrix Server Administration for Synapse Admin API and Conduwuit/Tuwunel `#admins:` rooms.
+  - Extended `--setup-agent`, `--headless`, `--api`, `--mcp`, and `--bridge` to support Matrix accounts (`--protocol matrix`, `--homeserver`), `thread_root_id`, and dual-protocol `resync_history`.
+- **Reliability, Sync & Audit Fixes**:
+  - Fixed OIDC/MAS token refresh & rotation, Sliding Sync `M_UNKNOWN_POS` recovery, reaction redaction tracking, HTTP PUT 2xx validation (preventing nginx HTTP 413 fake uploads), XMPP RFC 6120 chunked XML framing, fail-closed `sendEdit()`, and completed a full codebase & protocol audit eliminating duplicate crypto/UI logic.
+
 ## v1.1.6 (2026-12-10)
 
 - **Automatic Attachment Downloads**:

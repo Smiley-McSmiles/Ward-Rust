@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::models::Protocol;
 use crate::{Result, StorageError};
 
 /// Current Unix time in seconds (as f64).
@@ -42,18 +43,28 @@ pub fn resource_part(jid: &str) -> &str {
     }
 }
 
-/// Extract the localpart of a JID (or the bare JID if there is no `@`).
+/// Extract the localpart of a JID or Matrix ID (`@user:server`, `#alias:server`, `!room:server`).
 pub fn localpart(jid: &str) -> &str {
     let bare = jid.split('/').next().unwrap_or("");
+    if (bare.starts_with('@') || bare.starts_with('#') || bare.starts_with('!'))
+        && let Some((local, _)) = bare[1..].split_once(':')
+    {
+        return local;
+    }
     match bare.split_once('@') {
         Some((local, _)) => local,
         None => bare,
     }
 }
 
-/// Extract the lowercased domain part of a JID.
+/// Extract the lowercased domain/server part of a JID or Matrix ID.
 pub fn domain_part(jid: &str) -> String {
     let bare = jid.split('/').next().unwrap_or("");
+    if (bare.starts_with('@') || bare.starts_with('#') || bare.starts_with('!'))
+        && let Some((_, srv)) = bare[1..].split_once(':')
+    {
+        return srv.to_lowercase();
+    }
     match bare.split_once('@') {
         Some((_, dom)) => dom.to_lowercase(),
         None => bare.to_lowercase(),
@@ -82,6 +93,130 @@ pub fn valid_bare_jid(jid: &str) -> bool {
     }
     const FORBIDDEN: &[char] = &['"', '&', '\'', '/', ':', '<', '>', '@'];
     !dom.chars().any(|c| FORBIDDEN.contains(&c)) && !local.chars().any(|c| FORBIDDEN.contains(&c))
+}
+
+/// Validate a Matrix server name (`host` or `host:port`, including IPv6 `[::1]:8448`).
+pub fn valid_matrix_server_name(server: &str) -> bool {
+    if server.is_empty() || server.len() > 255 || server.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some(rest) = server.strip_prefix('[') {
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip.is_empty() {
+            return false;
+        }
+        if tail.is_empty() {
+            return true;
+        }
+        let Some(port) = tail.strip_prefix(':') else {
+            return false;
+        };
+        return !port.is_empty() && port.chars().all(|c| c.is_ascii_digit());
+    }
+    let (host, port) = match server.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (server, None),
+    };
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    if let Some(p) = port
+        && (p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    host.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+}
+
+/// Validate a Matrix user ID (`@localpart:server_name`).
+pub fn valid_matrix_user_id(mxid: &str) -> bool {
+    if mxid.is_empty() || mxid.len() > 255 || mxid.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some(rest) = mxid.strip_prefix('@') else {
+        return false;
+    };
+    let Some((local, server)) = rest.split_once(':') else {
+        return false;
+    };
+    if local.is_empty() || !valid_matrix_server_name(server) {
+        return false;
+    }
+    // Historical + modern Matrix localparts: printable ASCII except `:`.
+    local
+        .bytes()
+        .all(|b| (0x21..=0x7E).contains(&b) && b != b':')
+}
+
+/// Validate a Matrix room ID (`!opaque_id:server_name` or room-v12 `!opaque_id`).
+pub fn valid_matrix_room_id(room_id: &str) -> bool {
+    if room_id.is_empty() || room_id.len() > 255 || room_id.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some(rest) = room_id.strip_prefix('!') else {
+        return false;
+    };
+    match rest.split_once(':') {
+        Some((local, server)) => !local.is_empty() && valid_matrix_server_name(server),
+        None => !rest.is_empty() && rest.bytes().all(|b| (0x21..=0x7E).contains(&b)),
+    }
+}
+
+/// Validate a Matrix room alias (`#alias:server_name`).
+pub fn valid_matrix_room_alias(alias: &str) -> bool {
+    if alias.is_empty() || alias.len() > 255 || alias.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some(rest) = alias.strip_prefix('#') else {
+        return false;
+    };
+    let Some((local, server)) = rest.split_once(':') else {
+        return false;
+    };
+    !local.is_empty() && !local.contains(':') && valid_matrix_server_name(server)
+}
+
+/// Extract the server name from a Matrix ID (`@user:server`, `!room:server`, `#alias:server`).
+pub fn matrix_server_name(id: &str) -> Option<&str> {
+    let rest = id
+        .strip_prefix('@')
+        .or_else(|| id.strip_prefix('!'))
+        .or_else(|| id.strip_prefix('#'))?;
+    let (_, server) = rest.split_once(':')?;
+    if valid_matrix_server_name(server) {
+        Some(server)
+    } else {
+        None
+    }
+}
+
+/// Protocol-aware validation for an account identifier (`user@domain` for XMPP, `@user:server` for Matrix).
+pub fn valid_account_id(protocol: Protocol, id: &str) -> bool {
+    match protocol {
+        Protocol::Xmpp => valid_bare_jid(id),
+        Protocol::Matrix => valid_matrix_user_id(id),
+    }
+}
+
+/// Protocol-aware validation for a chat/room/peer identifier.
+pub fn valid_chat_id(protocol: Protocol, id: &str) -> bool {
+    match protocol {
+        Protocol::Xmpp => valid_bare_jid(id),
+        Protocol::Matrix => {
+            valid_matrix_room_id(id) || valid_matrix_room_alias(id) || valid_matrix_user_id(id)
+        }
+    }
+}
+
+/// Normalize an account identifier for storage/lookup.
+pub fn normalize_account_id(protocol: Protocol, id: &str) -> String {
+    match protocol {
+        Protocol::Xmpp => bare_jid(id),
+        Protocol::Matrix => id.trim().to_string(),
+    }
 }
 
 /// Generate a per-install resource like `ward.k3f9`.

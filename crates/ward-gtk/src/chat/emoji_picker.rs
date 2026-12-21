@@ -982,3 +982,142 @@ pub fn attach_emoji_button(
         btn.set_popover(Some(&pop));
     });
 }
+
+pub type StickerPickFn = Rc<dyn Fn(&str, &str, Option<&str>)>;
+
+/// Composer emoji & Matrix custom-emote/sticker picker.
+pub fn attach_composer_emoji_button(
+    button: &gtk::MenuButton,
+    ctx: Arc<crate::context::AppContext>,
+    chat_id_fn: Rc<dyn Fn() -> Option<(i64, String)>>,
+    on_pick: Rc<dyn Fn(&str)>,
+    on_pick_sticker: StickerPickFn,
+    on_close: Option<Rc<dyn Fn()>>,
+) {
+    button.set_create_popup_func(move |btn| {
+        if btn.popover().is_some() {
+            return;
+        }
+        let btn_weak = btn.downgrade();
+        let on_close_inner = on_close.clone();
+        let pop = create_emoji_picker(
+            Arc::clone(&ctx.core),
+            Rc::clone(&on_pick),
+            Some(Rc::new(move || {
+                if let Some(cb) = &on_close_inner {
+                    cb();
+                }
+                let bw = btn_weak.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(b) = bw.upgrade()
+                        && b.parent().is_some()
+                        && !b.is_active()
+                    {
+                        b.set_popover(None::<&gtk::Popover>);
+                    }
+                });
+            })),
+        );
+
+        // If the active chat is a Matrix room, append a "Custom & Stickers" section at the bottom
+        if let Some((account_id, room_id)) = chat_id_fn()
+            && let Some(mx) = ctx.core.backends.get_matrix(account_id)
+            && let Some(vbox) = pop.child().and_downcast::<gtk::Box>()
+        {
+            let exp = gtk::Expander::builder()
+                .label("Custom Emoji & Stickers")
+                .margin_top(4)
+                .build();
+            let flow = gtk::FlowBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .max_children_per_line(6)
+                .build();
+            let sc = gtk::ScrolledWindow::builder()
+                .max_content_height(140)
+                .propagate_natural_height(true)
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .child(&flow)
+                .build();
+            exp.set_child(Some(&sc));
+            vbox.append(&exp);
+
+            let pop_w = pop.downgrade();
+            let on_pick_c = Rc::clone(&on_pick);
+            let on_sticker_c = Rc::clone(&on_pick_sticker);
+            let loaded = Rc::new(Cell::new(false));
+            let ctx_c = Arc::clone(&ctx);
+            exp.connect_expanded_notify(move |e| {
+                if !e.is_expanded() || loaded.get() {
+                    return;
+                }
+                loaded.set(true);
+                let mx_c = Arc::clone(&mx);
+                let rid = room_id.clone();
+                let flow_w = flow.downgrade();
+                let pop_w2 = pop_w.clone();
+                let on_pick_c2 = Rc::clone(&on_pick_c);
+                let on_sticker_c2 = Rc::clone(&on_sticker_c);
+                ctx_c.spawn_bg(
+                    async move {
+                        let mut entries: Vec<(String, ward_matrix::emotes::EmoteImage)> = Vec::new();
+                        if let Ok(user_pack) = mx_c.get_user_emotes().await {
+                            entries.extend(user_pack.images);
+                        }
+                        if let Ok(room_pack) = mx_c.get_room_emotes(&rid, "").await {
+                            entries.extend(room_pack.images);
+                        }
+                        entries
+                    },
+                    move |entries| {
+                        let Some(fl) = flow_w.upgrade() else {
+                            return;
+                        };
+                        if entries.is_empty() {
+                            fl.insert(
+                                &gtk::Label::builder()
+                                    .label("No custom emoji or stickers configured.")
+                                    .css_classes(["dim-label", "caption"])
+                                    .build(),
+                                -1,
+                            );
+                            return;
+                        }
+                        for (shortcode, img) in entries {
+                            let is_sticker = img.usage.iter().any(|x| x == "sticker");
+                            let label = if is_sticker {
+                                format!("🏷 :{shortcode}:")
+                            } else {
+                                format!(":{shortcode}:")
+                            };
+                            let tip = img.body.as_deref().unwrap_or(&shortcode).to_string();
+                            let b = gtk::Button::builder()
+                                .label(&label)
+                                .css_classes(["flat", "caption"])
+                                .tooltip_text(&tip)
+                                .build();
+                            let pop_w3 = pop_w2.clone();
+                            let on_p = Rc::clone(&on_pick_c2);
+                            let on_s = Rc::clone(&on_sticker_c2);
+                            let sc_c = shortcode.clone();
+                            let url_c = img.url.clone();
+                            let mime_c = img.info.as_ref().and_then(|i| i.mimetype.clone());
+                            b.connect_clicked(move |_| {
+                                if is_sticker {
+                                    on_s(&sc_c, &url_c, mime_c.as_deref());
+                                } else {
+                                    on_p(&format!(":{sc_c}:"));
+                                }
+                                if let Some(p) = pop_w3.upgrade() {
+                                    p.popdown();
+                                }
+                            });
+                            fl.insert(&b, -1);
+                        }
+                    },
+                );
+            });
+        }
+
+        btn.set_popover(Some(&pop));
+    });
+}

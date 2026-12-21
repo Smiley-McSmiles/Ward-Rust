@@ -110,10 +110,11 @@ pub fn hex_color(text: &str, dark: bool) -> String {
 
 /// One or two uppercase letters for avatar placeholders (mirrors `ward/core/colors.py:initials`).
 pub fn initials(name: &str) -> String {
-    let cleaned: String = name
+    let trimmed = name.trim().trim_start_matches(['@', '#', '!']);
+    let cleaned: String = trimmed
         .chars()
         .map(|c| match c {
-            '@' | '.' | '_' => ' ',
+            '@' | ':' | '.' | '_' => ' ',
             _ => c,
         })
         .collect();

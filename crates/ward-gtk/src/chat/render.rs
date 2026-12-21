@@ -1123,4 +1123,319 @@ impl Renderer {
         }
         lbl
     }
+
+    /// Render Matrix `org.matrix.custom.html` (`formatted_body`) with `mx-reply` stripping,
+    /// click-to-reveal `data-mx-spoiler`, `data-mx-color`, code blocks, and `matrix.to` pill chips.
+    pub fn render_matrix_html_into(&self, container: &gtk::Box, html: &str) {
+        let stripped = ward_matrix::html::strip_mx_reply(html);
+        let clean = ward_matrix::html::sanitize_html(&stripped);
+        let mut rest = clean.as_str();
+
+        while !rest.is_empty() {
+            // Find next <pre> or <span data-mx-spoiler
+            let next_pre = rest.find("<pre");
+            let next_spoiler = find_spoiler_tag(rest);
+
+            let (kind, idx) = match (next_pre, next_spoiler) {
+                (Some(p), Some(s)) if p <= s => (Some("pre"), p),
+                (Some(_), Some(s)) => (Some("spoiler"), s),
+                (Some(p), None) => (Some("pre"), p),
+                (None, Some(s)) => (Some("spoiler"), s),
+                (None, None) => (None, rest.len()),
+            };
+
+            if idx > 0 {
+                self.append_matrix_html_segment(container, &rest[..idx]);
+            }
+
+            match kind {
+                Some("pre") => {
+                    let after_open = &rest[idx..];
+                    if let Some(gt) = after_open.find('>')
+                        && let Some(end_pre) = after_open[gt + 1..].find("</pre>")
+                    {
+                        let inner = &after_open[gt + 1..gt + 1 + end_pre];
+                        let code_text = strip_code_tags_and_unescape(inner);
+                        container.append(&self.build_simple_code_block(&code_text));
+                        rest = &after_open[gt + 1 + end_pre + 6..];
+                        continue;
+                    }
+                    self.append_matrix_html_segment(container, &rest[idx..]);
+                    break;
+                }
+                Some("spoiler") => {
+                    let after_open = &rest[idx..];
+                    if let Some(gt) = after_open.find('>')
+                        && let Some(end_span) = after_open[gt + 1..].find("</span>")
+                    {
+                        let open_tag = &after_open[..gt];
+                        let reason = extract_attr(open_tag, "data-mx-spoiler")
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "Spoiler".to_string());
+                        let inner = html_to_plain(&after_open[gt + 1..gt + 1 + end_span]);
+                        container.append(&build_spoiler_pill(&reason, &inner));
+                        rest = &after_open[gt + 1 + end_span + 7..];
+                        continue;
+                    }
+                    self.append_matrix_html_segment(container, &rest[idx..]);
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn append_matrix_html_segment(&self, container: &gtk::Box, html: &str) {
+        let pango_markup = matrix_html_to_pango(html);
+        let trimmed = pango_markup.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lbl = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(pango::WrapMode::WordChar)
+            .selectable(true)
+            .use_markup(true)
+            .build();
+        lbl.set_markup(trimmed);
+        if let Some(ref on_link) = self.on_link {
+            let cb = Rc::clone(on_link);
+            lbl.connect_activate_link(move |_, uri| {
+                if cb(uri, uri) {
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+        }
+        container.append(&lbl);
+    }
+
+    fn build_simple_code_block(&self, code: &str) -> gtk::Box {
+        let box_v = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .css_classes(["code-block"])
+            .build();
+        let hdr = gtk::Box::builder().spacing(6).build();
+        hdr.append(
+            &gtk::Label::builder()
+                .label("Code")
+                .xalign(0.0)
+                .hexpand(true)
+                .css_classes(["caption", "dim-label"])
+                .build(),
+        );
+        let copy_btn = gtk::Button::builder()
+            .icon_name("edit-copy-symbolic")
+            .css_classes(["flat", "circular"])
+            .tooltip_text("Copy code")
+            .build();
+        if let Some(ref on_code) = self.on_code_copy {
+            let cb = Rc::clone(on_code);
+            let code_c = code.to_string();
+            copy_btn.connect_clicked(move |_| cb(&code_c));
+        }
+        hdr.append(&copy_btn);
+        box_v.append(&hdr);
+
+        let lbl = gtk::Label::builder()
+            .label(code)
+            .xalign(0.0)
+            .selectable(true)
+            .wrap(true)
+            .wrap_mode(pango::WrapMode::WordChar)
+            .css_classes(["monospace"])
+            .build();
+        box_v.append(&lbl);
+        box_v
+    }
+}
+
+fn find_spoiler_tag(s: &str) -> Option<usize> {
+    let mut pos = 0;
+    while let Some(i) = s[pos..].find("<span") {
+        let abs = pos + i;
+        if let Some(gt) = s[abs..].find('>')
+            && s[abs..abs + gt].contains("data-mx-spoiler")
+        {
+            return Some(abs);
+        }
+        pos = abs + 5;
+    }
+    None
+}
+
+fn extract_attr(tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    if let Some(idx) = tag.find(&needle) {
+        let start = idx + needle.len();
+        if let Some(end) = tag[start..].find('"') {
+            return Some(tag[start..start + end].to_string());
+        }
+    }
+    None
+}
+
+fn strip_code_tags_and_unescape(s: &str) -> String {
+    let mut out = s.to_string();
+    if let Some(i) = out.find("<code")
+        && let Some(gt) = out[i..].find('>')
+    {
+        out = out[i + gt + 1..].to_string();
+    }
+    if let Some(end) = out.rfind("</code>") {
+        out.truncate(end);
+    }
+    html_unescape(&out).trim().to_string()
+}
+
+fn html_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+fn html_to_plain(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    html_unescape(&out)
+}
+
+fn build_spoiler_pill(reason: &str, content: &str) -> gtk::Box {
+    let box_h = gtk::Box::builder().spacing(6).build();
+    let revealed = Rc::new(Cell::new(false));
+    let btn = gtk::Button::builder()
+        .label(&format!("Spoiler: {reason} (click to reveal)"))
+        .css_classes(["pill", "flat"])
+        .build();
+    let content_c = content.to_string();
+    let reason_c = reason.to_string();
+    btn.connect_clicked(move |b| {
+        let next = !revealed.get();
+        revealed.set(next);
+        if next {
+            b.set_label(&content_c);
+        } else {
+            b.set_label(&format!("Spoiler: {reason_c} (click to reveal)"));
+        }
+    });
+    box_h.append(&btn);
+    box_h
+}
+
+fn matrix_html_to_pango(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    let mut open_spans: Vec<&'static str> = Vec::new();
+    while !rest.is_empty() {
+        if let Some(lt) = rest.find('<') {
+            if lt > 0 {
+                out.push_str(&xml_escape(&html_unescape(&rest[..lt])));
+            }
+            if let Some(gt) = rest[lt..].find('>') {
+                let tag = &rest[lt + 1..lt + gt];
+                let tag_lower = tag.trim().to_ascii_lowercase();
+                if tag_lower == "br" || tag_lower == "br/" || tag_lower == "br /" {
+                    out.push('\n');
+                } else if tag_lower == "/p" || tag_lower == "/blockquote" || tag_lower == "/li" {
+                    out.push('\n');
+                } else if tag_lower == "li" {
+                    out.push_str("• ");
+                } else if tag_lower == "b" || tag_lower == "strong" {
+                    out.push_str("<b>");
+                    open_spans.push("</b>");
+                } else if tag_lower == "/b" || tag_lower == "/strong" {
+                    if open_spans.last() == Some(&"</b>") {
+                        open_spans.pop();
+                        out.push_str("</b>");
+                    }
+                } else if tag_lower == "i" || tag_lower == "em" {
+                    out.push_str("<i>");
+                    open_spans.push("</i>");
+                } else if tag_lower == "/i" || tag_lower == "/em" {
+                    if open_spans.last() == Some(&"</i>") {
+                        open_spans.pop();
+                        out.push_str("</i>");
+                    }
+                } else if tag_lower == "u" {
+                    out.push_str("<u>");
+                    open_spans.push("</u>");
+                } else if tag_lower == "/u" {
+                    if open_spans.last() == Some(&"</u>") {
+                        open_spans.pop();
+                        out.push_str("</u>");
+                    }
+                } else if tag_lower == "s" || tag_lower == "del" || tag_lower == "strike" {
+                    out.push_str("<s>");
+                    open_spans.push("</s>");
+                } else if tag_lower == "/s" || tag_lower == "/del" || tag_lower == "/strike" {
+                    if open_spans.last() == Some(&"</s>") {
+                        open_spans.pop();
+                        out.push_str("</s>");
+                    }
+                } else if tag_lower == "code" {
+                    out.push_str("<tt>");
+                    open_spans.push("</tt>");
+                } else if tag_lower == "/code" {
+                    if open_spans.last() == Some(&"</tt>") {
+                        open_spans.pop();
+                        out.push_str("</tt>");
+                    }
+                } else if tag_lower.starts_with("a ") {
+                    if let Some(href) = extract_attr(tag, "href") {
+                        out.push_str(&format!("<a href=\"{}\">", xml_escape(&href)));
+                        open_spans.push("</a>");
+                    }
+                } else if tag_lower == "/a" {
+                    if open_spans.last() == Some(&"</a>") {
+                        open_spans.pop();
+                        out.push_str("</a>");
+                    }
+                } else if tag_lower.starts_with("span") || tag_lower.starts_with("font") {
+                    let fg = extract_attr(tag, "data-mx-color")
+                        .or_else(|| extract_attr(tag, "color"));
+                    let bg = extract_attr(tag, "data-mx-bg-color");
+                    if fg.is_some() || bg.is_some() {
+                        out.push_str("<span");
+                        if let Some(c) = fg {
+                            out.push_str(&format!(" foreground=\"{}\"", xml_escape(&c)));
+                        }
+                        if let Some(c) = bg {
+                            out.push_str(&format!(" background=\"{}\"", xml_escape(&c)));
+                        }
+                        out.push('>');
+                        open_spans.push("</span>");
+                    }
+                } else if tag_lower == "/span" || tag_lower == "/font" {
+                    if open_spans.last() == Some(&"</span>") {
+                        open_spans.pop();
+                        out.push_str("</span>");
+                    }
+                }
+                rest = &rest[lt + gt + 1..];
+            } else {
+                out.push_str(&xml_escape(&html_unescape(rest)));
+                break;
+            }
+        } else {
+            out.push_str(&xml_escape(&html_unescape(rest)));
+            break;
+        }
+    }
+    while let Some(close) = open_spans.pop() {
+        out.push_str(close);
+    }
+    out
 }

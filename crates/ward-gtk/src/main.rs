@@ -8,11 +8,14 @@ pub mod chatrow;
 pub mod check;
 pub mod context;
 pub mod details;
+pub mod devtools;
 pub mod dialogs;
 pub mod forms_view;
 pub mod main_helpers {
     pub use crate::check;
 }
+pub mod matrix_recovery;
+pub mod matrix_verify;
 pub mod members;
 pub mod memreport;
 pub mod models;
@@ -35,9 +38,9 @@ use ward_core::{Settings, WardPaths};
 pub const STYLE_CSS: &str = include_str!("../resources/style.css");
 
 #[derive(Debug, Parser)]
-#[command(name = "ward", version, about = "Ward — an XMPP client, encrypted by default")]
+#[command(name = "ward", version, about = "Ward — an XMPP & Matrix client, encrypted by default")]
 pub struct Cli {
-    /// xmpp: URIs to open
+    /// xmpp: or matrix: URIs to open
     pub uris: Vec<String>,
     /// Start hidden in background
     #[arg(short = 'b', long)]
@@ -69,16 +72,22 @@ pub struct Cli {
     /// Call the running Ward JSON API: --api <METHOD> [JSON]
     #[arg(long, num_args = 1..=2, value_names = ["METHOD", "JSON"])]
     pub api: Option<Vec<String>>,
-    /// Configure an agent XMPP account from the CLI
+    /// Configure an agent XMPP or Matrix account from the CLI
     #[arg(long)]
     pub setup_agent: bool,
-    /// Agent JID for --setup-agent
+    /// Agent JID or Matrix ID (@user:server) for --setup-agent
     #[arg(long, default_value = "")]
     pub jid: String,
+    /// Protocol for --setup-agent (xmpp or matrix; auto-detected from --jid if omitted)
+    #[arg(long, default_value = "")]
+    pub protocol: String,
+    /// Matrix homeserver URL for --setup-agent (auto-discovered via .well-known if omitted)
+    #[arg(long, default_value = "")]
+    pub homeserver: String,
     /// Password file for --setup-agent
     #[arg(long, default_value = "")]
     pub password_file: String,
-    /// Owner bare JID for --setup-agent (repeatable)
+    /// Owner bare JID or Matrix ID for --setup-agent (repeatable)
     #[arg(long)]
     pub owner: Vec<String>,
     /// Default AI harness (e.g. agy, opencode, claude, codex)
@@ -178,7 +187,7 @@ fn main() -> anyhow::Result<()> {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         if debug_mode {
             tracing_subscriber::EnvFilter::new(
-                "ward_gtk=debug,ward_core=debug,ward_xmpp=debug,ward_pq=debug,ward_omemo=debug,ward_calls=debug,ward_bridge=debug,ward_storage=debug,ward_markup=debug,info",
+                "ward_gtk=debug,ward_core=debug,ward_xmpp=debug,ward_matrix=debug,ward_pq=debug,ward_omemo=debug,ward_calls=debug,ward_bridge=debug,ward_storage=debug,ward_markup=debug,info",
             )
         } else {
             tracing_subscriber::EnvFilter::new("warn,ward_gtk=info,ward_core=info")
@@ -270,6 +279,8 @@ fn main() -> anyhow::Result<()> {
                     &cli.owner,
                     &cli.harness,
                     &cli.model,
+                    &cli.protocol,
+                    &cli.homeserver,
                 )
                 .await
             } else if let Some(ref api_args) = cli.api {

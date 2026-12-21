@@ -23,5 +23,6 @@ toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 ward-core.workspace = true
+ward-matrix.workspace = true
 ward-omemo.workspace = true
 ward-storage.workspace = true

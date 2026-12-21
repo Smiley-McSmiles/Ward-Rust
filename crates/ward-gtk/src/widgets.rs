@@ -2,7 +2,7 @@
 //! `ImageLightbox`, `AudioPlayer`, `FileCard`, time/presence formatters, trust badges,
 //! fingerprints, QR textures, and file/clipboard helpers.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -223,7 +223,7 @@ pub fn texture_async(
     callback: impl FnOnce(Option<gdk::Texture>) + 'static,
 ) -> Option<gdk::Texture> {
     let path_str = path.to_string_lossy().into_owned();
-    if path_str.is_empty() {
+    if path_str.is_empty() || path_str.contains("://") {
         callback(None);
         return None;
     }
@@ -317,9 +317,18 @@ struct AvatarState {
     show: Option<String>,
 }
 
+fn avatar_display_text(text: &str) -> &str {
+    let stripped = text.trim().trim_start_matches(['@', '#', '!']);
+    if stripped.is_empty() {
+        "?"
+    } else {
+        stripped
+    }
+}
+
 impl Avatar {
     pub fn new(size: i32, text: &str, path: &str, show: Option<&str>) -> Self {
-        let avatar = adw::Avatar::new(size, Some(if text.is_empty() { "?" } else { text }), true);
+        let avatar = adw::Avatar::new(size, Some(avatar_display_text(text)), true);
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&avatar));
         overlay.set_valign(gtk::Align::Start);
@@ -354,7 +363,7 @@ impl Avatar {
     }
 
     pub fn update(&self, text: &str, path: &str, show: Option<&str>) {
-        let label = if text.is_empty() { "?" } else { text };
+        let label = avatar_display_text(text);
         let (need_text, need_path, need_show) = {
             let mut st = self.state.borrow_mut();
             let nt = st.text != label;
@@ -378,7 +387,7 @@ impl Avatar {
         }
 
         if need_path {
-            if path.is_empty() {
+            if path.is_empty() || path.contains("://") {
                 self.avatar.set_custom_image(None::<&gdk::Paintable>);
             } else {
                 let p = PathBuf::from(path);
@@ -516,6 +525,15 @@ pub struct AudioPlayer {
 
 impl AudioPlayer {
     pub fn new(path: &Path, title: &str, duration_secs: Option<i32>) -> Self {
+        Self::with_waveform(path, title, duration_secs, None)
+    }
+
+    pub fn with_waveform(
+        path: &Path,
+        title: &str,
+        duration_secs: Option<i32>,
+        waveform: Option<&[f64]>,
+    ) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         root.add_css_class("attachment-card");
 
@@ -525,20 +543,89 @@ impl AudioPlayer {
         btn.set_valign(gtk::Align::Center);
         root.append(&btn);
 
-        let info = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let info = gtk::Box::new(gtk::Orientation::Vertical, 4);
         info.set_hexpand(true);
         let name_lbl = gtk::Label::new(Some(title));
         name_lbl.set_xalign(0.0);
         name_lbl.set_ellipsize(pango::EllipsizeMode::End);
         info.append(&name_lbl);
 
-        if let Some(secs) = duration_secs.filter(|&s| s > 0) {
-            let dur_lbl = gtk::Label::new(Some(&format!("{}:{:02}", secs / 60, secs % 60)));
-            dur_lbl.set_xalign(0.0);
-            dur_lbl.add_css_class("dim-label");
-            dur_lbl.add_css_class("caption");
-            info.append(&dur_lbl);
+        let total_secs = duration_secs.filter(|&s| s > 0).unwrap_or(0) as f64;
+        let progress = Rc::new(Cell::new(0.0_f64));
+        let start_offset_secs = Rc::new(Cell::new(0.0_f64));
+        let play_started_at: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
+
+        let bars: Vec<f64> = if let Some(wf) = waveform.filter(|w| !w.is_empty()) {
+            let target = 32;
+            (0..target)
+                .map(|i| {
+                    let idx = i * wf.len() / target;
+                    wf[idx.min(wf.len() - 1)].clamp(0.15, 1.0)
+                })
+                .collect()
+        } else {
+            // Deterministic pseudo-waveform bars when waveform metadata isn't provided
+            let mut seed = title.bytes().fold(0x9E37_79B9_u32, |acc, b| {
+                acc.wrapping_mul(31).wrapping_add(b as u32)
+            });
+            (0..32)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    0.22 + (((seed >> 16) % 78) as f64 / 100.0)
+                })
+                .collect()
+        };
+
+        let wave_area = gtk::DrawingArea::builder()
+            .content_height(24)
+            .hexpand(true)
+            .build();
+        {
+            let bars_c = bars.clone();
+            let prog_c = Rc::clone(&progress);
+            wave_area.set_draw_func(move |area, cr, w, h| {
+                let n = bars_c.len().max(1) as f64;
+                let step = (w as f64) / n;
+                let bar_w = (step * 0.62).max(2.0);
+                let frac = prog_c.get().clamp(0.0, 1.0);
+                let color_fg = area.color();
+                for (idx, &amp) in bars_c.iter().enumerate() {
+                    let x = idx as f64 * step + (step - bar_w) * 0.5;
+                    let bh = (h as f64 * amp).max(3.0);
+                    let y = ((h as f64) - bh) * 0.5;
+                    let bar_pos = (idx as f64 + 0.5) / n;
+                    if bar_pos <= frac {
+                        cr.set_source_rgba(
+                            color_fg.red() as f64,
+                            color_fg.green() as f64,
+                            color_fg.blue() as f64,
+                            0.92,
+                        );
+                    } else {
+                        cr.set_source_rgba(
+                            color_fg.red() as f64,
+                            color_fg.green() as f64,
+                            color_fg.blue() as f64,
+                            0.28,
+                        );
+                    }
+                    cr.rectangle(x, y, bar_w, bh);
+                    let _ = cr.fill();
+                }
+            });
         }
+        info.append(&wave_area);
+
+        let dur_lbl = gtk::Label::new(Some(&if total_secs > 0.0 {
+            let s = total_secs as i32;
+            format!("0:00 / {}:{:02}", s / 60, s % 60)
+        } else {
+            "Audio".to_string()
+        }));
+        dur_lbl.set_xalign(0.0);
+        dur_lbl.add_css_class("dim-label");
+        dur_lbl.add_css_class("caption");
+        info.append(&dur_lbl);
         root.append(&info);
 
         let child_rc: Rc<RefCell<Option<Child>>> = Rc::new(RefCell::new(None));
@@ -547,15 +634,71 @@ impl AudioPlayer {
         let timer_id: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
         let timer_clone = Rc::clone(&timer_id);
 
+        // Waveform click-to-scrub
+        {
+            let click = gtk::GestureClick::new();
+            let wave_w = wave_area.downgrade();
+            let prog_c = Rc::clone(&progress);
+            let off_c = Rc::clone(&start_offset_secs);
+            let started_c = Rc::clone(&play_started_at);
+            let dur_w = dur_lbl.downgrade();
+            let btn_w = btn.downgrade();
+            let path_c = path_owned.clone();
+            let child_c = Rc::clone(&child_rc);
+            click.connect_pressed(move |_, _, x, _| {
+                let Some(wave) = wave_w.upgrade() else {
+                    return;
+                };
+                let w = wave.width().max(1) as f64;
+                let frac = (x / w).clamp(0.0, 1.0);
+                prog_c.set(frac);
+                let seek_secs = if total_secs > 0.0 {
+                    frac * total_secs
+                } else {
+                    0.0
+                };
+                off_c.set(seek_secs);
+                *started_c.borrow_mut() = Some(Instant::now());
+                wave.queue_draw();
+                if let Some(dl) = dur_w.upgrade() && total_secs > 0.0 {
+                    let cur = seek_secs as i32;
+                    let tot = total_secs as i32;
+                    dl.set_text(&format!("{}:{:02} / {}:{:02}", cur / 60, cur % 60, tot / 60, tot % 60));
+                }
+                if let Some(b) = btn_w.upgrade() && b.is_active() {
+                    if let Some(mut ch) = child_c.borrow_mut().take() {
+                        let _ = ch.kill();
+                        let _ = ch.wait();
+                    }
+                    if let Some(ch) = spawn_audio_player_at(&path_c, seek_secs) {
+                        *child_c.borrow_mut() = Some(ch);
+                    }
+                }
+            });
+            wave_area.add_controller(click);
+        }
+
+        let prog_t = Rc::clone(&progress);
+        let off_t = Rc::clone(&start_offset_secs);
+        let started_t = Rc::clone(&play_started_at);
+        let wave_t = wave_area.downgrade();
+        let dur_t = dur_lbl.downgrade();
         btn.connect_toggled(move |b| {
             if b.is_active() {
                 b.set_icon_name("media-playback-stop-symbolic");
-                if let Some(c) = spawn_audio_player(&path_owned) {
+                let seek = off_t.get();
+                if let Some(c) = spawn_audio_player_at(&path_owned, seek) {
                     *child_for_toggle.borrow_mut() = Some(c);
+                    *started_t.borrow_mut() = Some(Instant::now());
                     let b_weak = b.downgrade();
                     let c_ref = Rc::clone(&child_for_toggle);
                     let t_ref = Rc::clone(&timer_clone);
-                    let id = glib::timeout_add_local(Duration::from_millis(250), move || {
+                    let prog_u = Rc::clone(&prog_t);
+                    let off_u = Rc::clone(&off_t);
+                    let started_u = Rc::clone(&started_t);
+                    let wave_u = wave_t.clone();
+                    let dur_u = dur_t.clone();
+                    let id = glib::timeout_add_local(Duration::from_millis(120), move || {
                         let mut guard = c_ref.borrow_mut();
                         let finished = match guard.as_mut() {
                             Some(ch) => matches!(ch.try_wait(), Ok(Some(_)) | Err(_)),
@@ -564,11 +707,35 @@ impl AudioPlayer {
                         if finished {
                             *guard = None;
                             *t_ref.borrow_mut() = None;
+                            *started_u.borrow_mut() = None;
+                            off_u.set(0.0);
+                            prog_u.set(0.0);
+                            if let Some(w) = wave_u.upgrade() {
+                                w.queue_draw();
+                            }
+                            if let Some(dl) = dur_u.upgrade() && total_secs > 0.0 {
+                                let tot = total_secs as i32;
+                                dl.set_text(&format!("0:00 / {}:{:02}", tot / 60, tot % 60));
+                            }
                             if let Some(btn) = b_weak.upgrade() {
                                 btn.set_active(false);
                             }
                             glib::ControlFlow::Break
                         } else {
+                            if total_secs > 0.0
+                                && let Some(st) = *started_u.borrow()
+                            {
+                                let cur = (off_u.get() + st.elapsed().as_secs_f64()).min(total_secs);
+                                prog_u.set((cur / total_secs).clamp(0.0, 1.0));
+                                if let Some(w) = wave_u.upgrade() {
+                                    w.queue_draw();
+                                }
+                                if let Some(dl) = dur_u.upgrade() {
+                                    let cs = cur as i32;
+                                    let ts = total_secs as i32;
+                                    dl.set_text(&format!("{}:{:02} / {}:{:02}", cs / 60, cs % 60, ts / 60, ts % 60));
+                                }
+                            }
                             glib::ControlFlow::Continue
                         }
                     });
@@ -585,6 +752,7 @@ impl AudioPlayer {
                     let _ = ch.kill();
                     let _ = ch.wait();
                 }
+                *started_t.borrow_mut() = None;
             }
         });
 
@@ -618,11 +786,29 @@ impl AudioPlayer {
     }
 }
 
+fn spawn_audio_player_at(path: &Path, start_secs: f64) -> Option<Child> {
+    if start_secs > 0.5 {
+        let ss = format!("{start_secs:.2}");
+        if let Ok(ch) = Command::new("ffplay")
+            .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-ss", &ss])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            return Some(ch);
+        }
+    }
+    spawn_audio_player(path)
+}
+
 fn spawn_audio_player(path: &Path) -> Option<Child> {
     let candidates: &[(&str, &[&str])] = &[
         ("pw-play", &[]),
         ("paplay", &[]),
         ("gst-play-1.0", &["--no-interactive", "-q"]),
+        ("ffplay", &["-nodisp", "-autoexit", "-loglevel", "quiet"]),
         ("ogg123", &["-q"]),
     ];
     for (bin, args) in candidates {
@@ -637,6 +823,113 @@ fn spawn_audio_player(path: &Path) -> Option<Child> {
         }
     }
     None
+}
+
+/// Simple voice message recorder spawning `pw-record`, `parecord`, `arecord`, or `ffmpeg`.
+pub struct VoiceRecorder {
+    child: Option<Child>,
+    out_path: PathBuf,
+    started_at: Instant,
+}
+
+impl VoiceRecorder {
+    pub fn start() -> Option<Self> {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir();
+        let ogg_path = dir.join(format!("ward-voice-{ts}.ogg"));
+        if let Ok(ch) = Command::new("pw-record")
+            .arg(&ogg_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            return Some(Self {
+                child: Some(ch),
+                out_path: ogg_path,
+                started_at: Instant::now(),
+            });
+        }
+        let wav_path = dir.join(format!("ward-voice-{ts}.wav"));
+        for (bin, args) in [
+            ("parecord", vec!["--file-format=wav"]),
+            ("arecord", vec!["-f", "cd"]),
+        ] {
+            if let Ok(ch) = Command::new(bin)
+                .args(&args)
+                .arg(&wav_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                return Some(Self {
+                    child: Some(ch),
+                    out_path: wav_path,
+                    started_at: Instant::now(),
+                });
+            }
+        }
+        None
+    }
+
+    pub fn elapsed_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    pub fn stop_and_save(mut self) -> Option<(PathBuf, i32)> {
+        let secs = self.started_at.elapsed().as_secs().max(1) as i32;
+        if let Some(mut ch) = self.child.take() {
+            #[cfg(unix)]
+            {
+                let pid = ch.id().to_string();
+                let _ = Command::new("kill")
+                    .args(["-INT", &pid])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = ch.wait();
+        }
+        if self.out_path.exists()
+            && std::fs::metadata(&self.out_path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false)
+        {
+            Some((self.out_path, secs))
+        } else {
+            let _ = std::fs::remove_file(&self.out_path);
+            None
+        }
+    }
+
+    pub fn cancel(mut self) {
+        if let Some(mut ch) = self.child.take() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+        let _ = std::fs::remove_file(&self.out_path);
+    }
+}
+
+/// Decode a BlurHash string into a `gdk::Texture` placeholder.
+pub fn decode_blurhash_texture(blurhash: &str, width: u32, height: u32) -> Option<gdk::Texture> {
+    let w = width.clamp(8, 64);
+    let h = height.clamp(8, 64);
+    let rgba = ward_matrix::blurhash::decode_blurhash(blurhash, w, h, 1.0).ok()?;
+    let bytes = glib::Bytes::from_owned(rgba);
+    let tex = gdk::MemoryTexture::new(
+        w as i32,
+        h as i32,
+        gdk::MemoryFormat::R8g8b8a8,
+        &bytes,
+        (w * 4) as usize,
+    );
+    Some(tex.upcast())
 }
 
 /// Reusable attachment file card with progress bar and open/save/download actions.

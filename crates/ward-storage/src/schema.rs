@@ -62,6 +62,8 @@ pub struct Spec {
     pub unit: &'static str,
     pub advanced: bool,
     pub device: &'static str,
+    /// Protocol scope: `""` for all protocols, `"xmpp"` for XMPP-only, `"matrix"` for Matrix-only.
+    pub protocol: &'static str,
 }
 
 impl Spec {
@@ -81,6 +83,7 @@ impl Spec {
             unit: "",
             advanced: false,
             device: "",
+            protocol: "",
         }
     }
 
@@ -149,6 +152,11 @@ impl Spec {
 
     fn device(mut self, dev: &'static str) -> Self {
         self.device = dev;
+        self
+    }
+
+    fn protocol(mut self, proto: &'static str) -> Self {
+        self.protocol = proto;
         self
     }
 }
@@ -440,6 +448,16 @@ pub static SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             .page("chats")
             .group("Groups")
             .str_choices(&[("summary", "Summary"), ("all", "Every line"), ("hidden", "Hidden")]),
+        Spec::new("chats.show_matrix_state_events", SpecType::Bool, json!(true))
+            .title("Show Matrix state events")
+            .subtitle("Display room topic, power level, and membership change lines in Matrix timelines")
+            .page("chats")
+            .group("Groups"),
+        Spec::new("chats.matrix_url_previews", SpecType::Bool, json!(false))
+            .title("Matrix URL previews")
+            .subtitle("Fetch server-side URL preview metadata via the Matrix homeserver")
+            .page("chats")
+            .group("Messages"),
         Spec::new("chats.auto_download_mb", SpecType::Choice, json!(5))
             .title("Auto-download attachments")
             .subtitle("Download images, voice messages, and files from contacts automatically up to this size")
@@ -775,6 +793,72 @@ pub static SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             .group("Encryption keys")
             .range(25, 99),
 
+        // -------------------------------------------------------------- Matrix
+        Spec::new("matrix.sync_mode", SpecType::Choice, json!("auto"))
+            .title("Matrix sync mode")
+            .subtitle("Sliding Sync (MSC4186) is faster when supported by the homeserver")
+            .page("advanced")
+            .group("Matrix")
+            .protocol("matrix")
+            .str_choices(&[
+                ("auto", "Automatic (Sliding Sync with /sync fallback)"),
+                ("sliding", "Sliding Sync (MSC4186)"),
+                ("v3", "Legacy /sync (v3)"),
+            ]),
+        Spec::new("matrix.encrypt_new_rooms", SpecType::Bool, json!(true))
+            .title("Encrypt new Matrix rooms by default")
+            .subtitle("Enable Megolm end-to-end encryption when creating DMs and private rooms")
+            .page("encryption")
+            .group("Matrix")
+            .protocol("matrix"),
+        Spec::new("matrix.private_read_receipts", SpecType::Bool, json!(false))
+            .title("Send private read receipts")
+            .subtitle("Hide your Matrix read receipts from other room members (MSC2285)")
+            .page("encryption")
+            .group("Matrix")
+            .protocol("matrix"),
+        Spec::new("matrix.block_unverified", SpecType::Bool, json!(false))
+            .title("Block messages to unverified Matrix devices")
+            .subtitle("Refuse to share Megolm keys with unverified devices")
+            .page("encryption")
+            .group("Matrix")
+            .protocol("matrix"),
+        Spec::new("matrix.prefer_matrix_rtc", SpecType::Bool, json!(true))
+            .title("Prefer MatrixRTC for group calls")
+            .subtitle("Use LiveKit SFU (MSC3401) when available on the homeserver")
+            .page("calls")
+            .group("Matrix")
+            .protocol("matrix"),
+        Spec::new("matrix.auto_backup", SpecType::Bool, json!(true))
+            .title("Automatically back up Matrix room keys")
+            .subtitle("Upload Megolm session keys to encrypted server backup (SSSS)")
+            .page("encryption")
+            .group("Matrix")
+            .protocol("matrix"),
+        Spec::new("matrix.key_rotation_days", SpecType::Int, json!(7))
+            .title("Matrix key rotation age")
+            .subtitle("Rotate outbound Megolm session keys after this many days")
+            .page("advanced")
+            .group("Matrix")
+            .protocol("matrix")
+            .range(1, 90)
+            .unit("days"),
+        Spec::new("matrix.key_rotation_msgs", SpecType::Int, json!(100))
+            .title("Matrix key rotation message limit")
+            .subtitle("Rotate outbound Megolm session keys after this many messages")
+            .page("advanced")
+            .group("Matrix")
+            .protocol("matrix")
+            .range(10, 1000)
+            .step(10),
+        Spec::new("matrix.rtc_focus_override", SpecType::Str, json!(""))
+            .title("MatrixRTC focus URL override")
+            .subtitle("Optional LiveKit SFU focus URL overriding homeserver .well-known")
+            .page("calls")
+            .group("Matrix")
+            .protocol("matrix")
+            .advanced(),
+
         // -------------------------------------------------------------- Internal state
         Spec::new("window.width", SpecType::Int, json!(1000)),
         Spec::new("window.height", SpecType::Int, json!(720)),
@@ -783,6 +867,7 @@ pub static SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
         Spec::new("ui.account_filter", SpecType::Str, json!("")),
         Spec::new("ui.last_chat", SpecType::Str, json!("")),
         Spec::new("ui.members_panel", SpecType::Bool, json!(true)),
+        Spec::new("matrix_verified_only", SpecType::Bool, json!(false)),
     ]
 });
 
@@ -798,26 +883,31 @@ pub static ACCOUNT_SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             .title("Server address (empty = auto)")
             .subtitle("Empty looks the server up automatically")
             .group("Connection")
+            .protocol("xmpp")
             .advanced(),
         Spec::new("port", SpecType::Int, json!(0))
             .title("Port")
             .subtitle("0 for the default")
             .group("Connection")
+            .protocol("xmpp")
             .range(0, 65535)
             .advanced(),
         Spec::new("tls", SpecType::Choice, json!("auto"))
             .title("Encryption of the connection")
             .group("Connection")
+            .protocol("xmpp")
             .advanced()
             .str_choices(&[("auto", "Automatic"), ("starttls", "STARTTLS"), ("direct", "Direct TLS")]),
         Spec::new("resource", SpecType::Str, json!(""))
             .title("Resource (device name on server)")
             .subtitle("The name of this device on the server")
             .group("Connection")
+            .protocol("xmpp")
             .advanced(),
         Spec::new("priority", SpecType::Int, json!(0))
             .title("Priority")
             .group("Connection")
+            .protocol("xmpp")
             .range(-128, 127)
             .advanced(),
         Spec::new("proxy", SpecType::Choice, json!("system"))
@@ -838,13 +928,16 @@ pub static ACCOUNT_SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
         Spec::new("allow_plain", SpecType::Bool, json!(false))
             .title("Allow PLAIN sign-in")
             .subtitle("Only over an encrypted connection; needed by some old servers")
-            .group("Security"),
+            .group("Security")
+            .protocol("xmpp"),
         Spec::new("pinned_certs", SpecType::Json, json!([]))
-            .group("Security"),
+            .group("Security")
+            .protocol("xmpp"),
         Spec::new("client_cert", SpecType::Str, json!(""))
             .title("Client certificate")
             .subtitle("Sign in with a certificate (SASL EXTERNAL)")
             .group("Security")
+            .protocol("xmpp")
             .advanced(),
         Spec::new("store_password", SpecType::Choice, json!("keyring"))
             .title("Remember password")
@@ -857,6 +950,7 @@ pub static ACCOUNT_SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
         Spec::new("encryption", SpecType::Choice, json!("default"))
             .title("Default encryption")
             .group("Security")
+            .protocol("xmpp")
             .str_choices(&[
                 ("default", "Like Preferences"),
                 ("always", "Always"),
@@ -866,20 +960,25 @@ pub static ACCOUNT_SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             ]),
         Spec::new("pgp_key", SpecType::Str, json!(""))
             .title("OpenPGP key")
-            .group("Security"),
+            .group("Security")
+            .protocol("xmpp"),
         Spec::new("answer_version", SpecType::Bool, json!(false))
             .title("Tell others which app you use")
-            .group("Privacy"),
+            .group("Privacy")
+            .protocol("xmpp"),
         Spec::new("answer_time", SpecType::Bool, json!(false))
             .title("Tell others your local time")
-            .group("Privacy"),
+            .group("Privacy")
+            .protocol("xmpp"),
         Spec::new("answer_last", SpecType::Bool, json!(false))
             .title("Tell others when you were last active")
-            .group("Privacy"),
+            .group("Privacy")
+            .protocol("xmpp"),
         Spec::new("send_idle", SpecType::Bool, json!(true))
             .title("Send idle time")
             .subtitle("Contacts see how long you have been away")
-            .group("Privacy"),
+            .group("Privacy")
+            .protocol("xmpp"),
         Spec::new("first_sync_days", SpecType::Int, json!(7))
             .title("Days of history to load on first sync")
             .group("History")
@@ -904,6 +1003,113 @@ pub static ACCOUNT_SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
         Spec::new("nickname", SpecType::Str, json!(""))
             .title("Nickname")
             .group("Profile"),
+
+        // -------------------------------------------------------------- Matrix per-account
+        Spec::new("sync_mode", SpecType::Choice, json!("default"))
+            .title("Sync mode")
+            .subtitle("Override Preferences → Advanced → Matrix sync mode")
+            .group("Matrix")
+            .protocol("matrix")
+            .str_choices(&[
+                ("default", "Like Preferences"),
+                ("auto", "Automatic (Sliding Sync with /sync fallback)"),
+                ("sliding", "Sliding Sync (MSC4186)"),
+                ("v3", "Legacy /sync (v3)"),
+            ]),
+        Spec::new("encrypt_new_rooms", SpecType::Choice, json!("default"))
+            .title("Encrypt new rooms by default")
+            .group("Matrix")
+            .protocol("matrix")
+            .str_choices(&[("default", "Like Preferences"), ("on", "On"), ("off", "Off")]),
+        Spec::new("private_read_receipts", SpecType::Choice, json!("default"))
+            .title("Send private read receipts")
+            .group("Matrix")
+            .protocol("matrix")
+            .str_choices(&[("default", "Like Preferences"), ("on", "On"), ("off", "Off")]),
+        Spec::new("block_unverified", SpecType::Choice, json!("default"))
+            .title("Block messages to unverified devices")
+            .group("Matrix")
+            .protocol("matrix")
+            .str_choices(&[("default", "Like Preferences"), ("on", "On"), ("off", "Off")]),
+        Spec::new("prefer_matrix_rtc", SpecType::Choice, json!("default"))
+            .title("Prefer MatrixRTC for group calls")
+            .group("Matrix")
+            .protocol("matrix")
+            .str_choices(&[("default", "Like Preferences"), ("on", "On"), ("off", "Off")]),
+        Spec::new("auto_backup", SpecType::Choice, json!("default"))
+            .title("Automatically back up room keys")
+            .group("Matrix")
+            .protocol("matrix")
+            .str_choices(&[("default", "Like Preferences"), ("on", "On"), ("off", "Off")]),
+        Spec::new("rtc_focus_override", SpecType::Str, json!(""))
+            .title("MatrixRTC focus URL override")
+            .subtitle("Optional LiveKit SFU focus URL for this account")
+            .group("Matrix")
+            .protocol("matrix")
+            .advanced(),
+        Spec::new("homeserver", SpecType::Str, json!(""))
+            .title("Homeserver URL")
+            .subtitle("Matrix homeserver base URL for this account")
+            .group("Matrix")
+            .protocol("matrix"),
+        Spec::new("device_id", SpecType::Str, json!(""))
+            .title("Device ID")
+            .subtitle("Matrix device identifier for this session")
+            .group("Matrix")
+            .protocol("matrix")
+            .advanced(),
+        Spec::new("device_name", SpecType::Str, json!(""))
+            .title("Device display name")
+            .subtitle("Human-readable name for this Matrix session")
+            .group("Matrix")
+            .protocol("matrix"),
+        Spec::new("oidc_account_mgmt_url", SpecType::Str, json!(""))
+            .title("OIDC account management URL")
+            .subtitle("Discovered Matrix Authentication Service (MAS) account URL")
+            .group("Matrix")
+            .protocol("matrix")
+            .advanced(),
+        Spec::new("matrix_recovery_unlocked", SpecType::Bool, json!(false))
+            .title("Recovery key unlocked")
+            .subtitle("Whether Matrix Secret Storage and key backup have been unlocked on this device")
+            .group("Matrix")
+            .protocol("matrix")
+            .advanced(),
+        Spec::new("matrix_unverified_session", SpecType::Bool, json!(false))
+            .title("Unverified session")
+            .subtitle("Whether this Matrix session is not yet cross-signed or verified")
+            .group("Matrix")
+            .protocol("matrix")
+            .advanced(),
+        Spec::new("matrix_dismissed_login_devices", SpecType::Str, json!("[]"))
+            .title("Dismissed unverified login alerts")
+            .subtitle("JSON list of Matrix device IDs whose new-login warning was dismissed")
+            .group("Matrix")
+            .protocol("matrix")
+            .advanced(),
+        Spec::new("matrix_refresh_token", SpecType::Str, json!(""))
+            .title("Refresh token")
+            .subtitle("Rotating Matrix refresh token for automatic access token renewal")
+            .group("Matrix")
+            .protocol("matrix")
+            .advanced(),
+        Spec::new("matrix_oidc_token_endpoint", SpecType::Str, json!(""))
+            .title("OIDC token endpoint")
+            .subtitle("Discovered MAS / OIDC token endpoint for refresh")
+            .group("Matrix")
+            .protocol("matrix")
+            .advanced(),
+        Spec::new("matrix_oidc_client_id", SpecType::Str, json!(""))
+            .title("OIDC client ID")
+            .subtitle("Registered OIDC client ID used for MAS token refresh")
+            .group("Matrix")
+            .protocol("matrix")
+            .advanced(),
+        Spec::new("matrix_verified_only", SpecType::Bool, json!(false))
+            .title("Only send to verified devices")
+            .subtitle("Block outgoing Megolm key sharing to unverified Matrix devices")
+            .group("Matrix")
+            .protocol("matrix"),
     ]
 });
 
@@ -913,6 +1119,19 @@ pub fn spec(key: &str) -> Option<&'static Spec> {
 
 pub fn account_spec(key: &str) -> Option<&'static Spec> {
     ACCOUNT_SPECS.iter().find(|s| s.key == key)
+}
+
+/// Return all account specs applicable to `protocol` (`"xmpp"` or `"matrix"`).
+pub fn account_specs_for_protocol(protocol: &str) -> Vec<&'static Spec> {
+    ACCOUNT_SPECS
+        .iter()
+        .filter(|s| s.protocol.is_empty() || s.protocol == protocol)
+        .collect()
+}
+
+/// Returns true when an account option key is XMPP-only and should be hidden on Matrix accounts.
+pub fn is_xmpp_only_account_option(key: &str) -> bool {
+    account_spec(key).is_some_and(|s| s.protocol == "xmpp")
 }
 
 pub fn default(key: &str) -> Option<Value> {

@@ -50,6 +50,7 @@
             "dist",
             ".git",
             "target",
+            "crates/ward-matrix-jni/target",
             "vendor",
             ".cargo"
           ]

@@ -8,7 +8,7 @@ use gtk4 as gtk;
 use gtk::{gio, pango};
 use libadwaita as adw;
 use libadwaita::prelude::*;
-use ward_core::DeviceItem;
+use ward_core::{DeviceItem, Protocol};
 use ward_omemo::TrustLevel;
 use ward_storage::util::bare_jid;
 use ward_xmpp::uri as xmpp_uri;
@@ -132,6 +132,10 @@ pub fn show_devices_dialog(
     let Some(acc) = ctx.core.accounts.get(account_id) else {
         return;
     };
+    if acc.row.protocol == Protocol::Matrix {
+        show_matrix_devices_dialog(ctx, account_id, jid, parent);
+        return;
+    }
     let bare = bare_jid(jid);
     let own = bare == bare_jid(&acc.row.jid);
     let title = if own {
@@ -261,7 +265,7 @@ pub fn show_devices_dialog(
 
     if own {
         let backup = base.group(
-            "Backup & Restore",
+            "Backup &amp; Restore",
             "Back up this device's encryption keys before reinstalling Ward or moving to another computer",
         );
         let expd = adw::ActionRow::builder()
@@ -357,6 +361,266 @@ pub fn show_devices_dialog(
     link_entry.connect_apply(move |e| d_ver.verify_link(&e.text()));
 
     dlg.refresh();
+    base.present(parent);
+}
+
+fn show_matrix_devices_dialog(
+    ctx: Arc<AppContext>,
+    account_id: i64,
+    jid: &str,
+    parent: Option<&gtk::Widget>,
+) {
+    let Some(acc) = ctx.core.accounts.get(account_id) else {
+        return;
+    };
+    let own = jid.trim().eq_ignore_ascii_case(acc.row.jid.trim());
+    let title = if own {
+        "Your Matrix Devices &amp; Keys".to_string()
+    } else {
+        format!("Devices of {}", widgets::escape(jid))
+    };
+    let base = BaseDialog::new(Arc::clone(&ctx), &title, None, 560, 640, false);
+
+    let ref_btn = gtk::Button::builder()
+        .icon_name("view-refresh-symbolic")
+        .tooltip_text("Refresh Matrix device list")
+        .build();
+    base.header.pack_end(&ref_btn);
+
+    let cur_device_id = ctx
+        .core
+        .backends
+        .get_matrix(account_id)
+        .and_then(|m| m.client())
+        .and_then(|c| c.config.device_id.clone())
+        .or_else(|| {
+            (!acc.row.matrix_device_id.is_empty()).then(|| acc.row.matrix_device_id.clone())
+        })
+        .unwrap_or_else(|| "Unknown".to_string());
+
+    if own {
+        let this_grp = base.group("This Device &amp; Keys", "");
+        let dev_row = adw::ActionRow::builder()
+            .title("Device ID")
+            .subtitle(widgets::escape(&cur_device_id))
+            .subtitle_selectable(true)
+            .build();
+        dev_row.add_css_class("property");
+        this_grp.add(&dev_row);
+
+        let qr_ver = adw::ActionRow::builder()
+            .title("Show this device's QR / SAS Verification")
+            .subtitle("Verify with your other Matrix sessions using emoji or QR")
+            .activatable(true)
+            .build();
+        qr_ver.add_suffix(&gtk::Image::from_icon_name("ward-qr-symbolic"));
+        {
+            let ctx_v = Arc::clone(&ctx);
+            qr_ver.connect_activated(move |_| {
+                crate::matrix_verify::show_verify_dialog(&ctx_v, account_id, None);
+            });
+        }
+        this_grp.add(&qr_ver);
+
+        let share_addr = adw::ActionRow::builder()
+            .title("Share Matrix address QR")
+            .subtitle(widgets::escape(&format!("https://matrix.to/#/{}", acc.row.jid)))
+            .activatable(true)
+            .build();
+        share_addr.add_suffix(&gtk::Image::from_icon_name("ward-qr-symbolic"));
+        {
+            let b_s = base.clone();
+            let link = format!("https://matrix.to/#/{}", acc.row.jid);
+            share_addr.connect_activated(move |_| {
+                show_share_dialog(
+                    Some(b_s.toasts.upcast_ref::<gtk::Widget>()),
+                    "Your Matrix address",
+                    &link,
+                    "Scan with any Matrix client to message you",
+                );
+            });
+        }
+        this_grp.add(&share_addr);
+
+        let rec_row = adw::ActionRow::builder()
+            .title("Cross-Signing &amp; Recovery Key…")
+            .subtitle("Manage SSSS recovery key and Megolm room key backup")
+            .activatable(true)
+            .build();
+        rec_row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        {
+            let ctx_r = Arc::clone(&ctx);
+            rec_row.connect_activated(move |_| {
+                crate::matrix_recovery::show_recovery_dialog(&ctx_r, account_id);
+            });
+        }
+        this_grp.add(&rec_row);
+    }
+
+    let devs_grp = base.group(
+        "Matrix Devices",
+        if own {
+            "Signed-in sessions on your Matrix account"
+        } else {
+            "Known Matrix devices for this user"
+        },
+    );
+    let dev_rows: Rc<RefCell<Vec<gtk::Widget>>> = Rc::new(RefCell::new(Vec::new()));
+    let load_devices: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let load_fn = {
+        let b = base.clone();
+        let g = devs_grp.clone();
+        let dr = Rc::clone(&dev_rows);
+        let target_jid = jid.to_string();
+        let cd = cur_device_id.clone();
+        Rc::new(move || {
+            for r in dr.borrow_mut().drain(..) {
+                g.remove(&r);
+            }
+            let sp = adw::Spinner::new();
+            g.add(&sp);
+            dr.borrow_mut().push(sp.upcast());
+
+            let core = Arc::clone(&b.ctx.core);
+            let b2 = b.clone();
+            let g2 = g.clone();
+            let dr2 = Rc::clone(&dr);
+            let tj = target_jid.clone();
+            let tj_cb = target_jid.clone();
+            let cd2 = cd.clone();
+            b.ctx.spawn_bg(
+                async move {
+                    if own {
+                        let mx = core
+                            .backends
+                            .get_matrix(account_id)
+                            .filter(|m| m.online())
+                            .ok_or_else(|| {
+                                ward_core::CoreError::NotConnected("Not connected".into())
+                            })?;
+                        let devs = mx.list_devices().await?;
+                        let items: Vec<(String, String, String, bool)> = devs
+                            .into_iter()
+                            .map(|d| {
+                                let is_cur = d.device_id == cd2;
+                                let name = d
+                                    .display_name
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| d.device_id.clone());
+                                (d.device_id, name, String::new(), is_cur)
+                            })
+                            .collect();
+                        Ok::<_, ward_core::CoreError>(items)
+                    } else {
+                        let rows = core
+                            .db
+                            .run(move |db| db.list_matrix_devices(account_id, &tj))
+                            .await?;
+                        let items: Vec<(String, String, String, bool)> = rows
+                            .into_iter()
+                            .map(|d| {
+                                let name = if d.display_name.is_empty() {
+                                    d.device_id.clone()
+                                } else {
+                                    d.display_name
+                                };
+                                (d.device_id, name, d.ed25519_key, d.trust == "verified")
+                            })
+                            .collect();
+                        Ok::<_, ward_core::CoreError>(items)
+                    }
+                },
+                move |res| {
+                    for r in dr2.borrow_mut().drain(..) {
+                        g2.remove(&r);
+                    }
+                    match res {
+                        Ok(items) if items.is_empty() => {
+                            let r = adw::ActionRow::builder()
+                                .title("No Matrix devices found")
+                                .build();
+                            g2.add(&r);
+                            dr2.borrow_mut().push(r.upcast());
+                        }
+                        Ok(items) => {
+                            for (did, name, ed_key, flag) in items {
+                                let sub = if own {
+                                    if flag {
+                                        format!("{did} · This device")
+                                    } else {
+                                        did.clone()
+                                    }
+                                } else {
+                                    let fp = if ed_key.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" · {}", &ed_key[..ed_key.len().min(16)])
+                                    };
+                                    if flag {
+                                        format!("{did}{fp} · Verified")
+                                    } else {
+                                        format!("{did}{fp} · Unverified")
+                                    }
+                                };
+                                let row = adw::ActionRow::builder()
+                                    .title(widgets::escape(&name))
+                                    .subtitle(widgets::escape(&sub))
+                                    .build();
+                                let ver_btn = gtk::Button::builder()
+                                    .label("Verify")
+                                    .valign(gtk::Align::Center)
+                                    .build();
+                                let ctx_v = Arc::clone(&b2.ctx);
+                                let tj_v = if own {
+                                    None
+                                } else {
+                                    Some(tj_cb.clone())
+                                };
+                                ver_btn.connect_clicked(move |_| {
+                                    crate::matrix_verify::show_verify_dialog(
+                                        &ctx_v,
+                                        account_id,
+                                        tj_v.as_deref(),
+                                    );
+                                });
+                                row.add_suffix(&ver_btn);
+                                g2.add(&row);
+                                dr2.borrow_mut().push(row.upcast());
+                            }
+                        }
+                        Err(e) => b2.toast(&e.to_string()),
+                    }
+                },
+            );
+        })
+    };
+    *load_devices.borrow_mut() = Some(Rc::clone(&load_fn) as Rc<dyn Fn()>);
+    load_fn();
+    {
+        let ld = Rc::clone(&load_devices);
+        ref_btn.connect_clicked(move |_| {
+            if let Some(f) = ld.borrow().as_ref() {
+                f();
+            }
+        });
+    }
+
+    let ver_grp = base.group("Verification", "");
+    let sas_row = adw::ActionRow::builder()
+        .title("Interactive SAS Emoji / QR Verification…")
+        .subtitle("Start an interactive verification session")
+        .activatable(true)
+        .build();
+    sas_row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+    {
+        let ctx_v = Arc::clone(&ctx);
+        let j_v = jid.to_string();
+        sas_row.connect_activated(move |_| {
+            crate::matrix_verify::show_verify_dialog(&ctx_v, account_id, Some(&j_v));
+        });
+    }
+    ver_grp.add(&sas_row);
+
     base.present(parent);
 }
 

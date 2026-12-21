@@ -328,6 +328,7 @@ async fn adapters_session_id_workdir_prompt_argv_and_killpg_cancellation() {
     assert_eq!(mode, 0o700);
 
     let prompt = build_prompt(
+        "xmpp",
         7,
         "guest@example.com",
         "Check status",
@@ -339,12 +340,35 @@ async fn adapters_session_id_workdir_prompt_argv_and_killpg_cancellation() {
         "Ada",
         "Persona text",
         true,
+        "",
     );
+    assert!(prompt.contains("[Ward Bridge]"));
+    assert!(prompt.contains("protocol: xmpp"));
+    assert!(!prompt.contains("thread_root_id:"));
     assert!(prompt.contains("Guest turn: do NOT expose admin internals"));
     assert!(prompt.contains("send a brief acknowledgment first"));
     assert!(prompt.contains("[Active model card: Ada]"));
     assert!(prompt.contains("The user stopped the previous turn before it finished."));
     assert!(prompt.contains("Check status"));
+
+    let mx_prompt = build_prompt(
+        "matrix",
+        9,
+        "@alice:matrix.org",
+        "In thread",
+        &[],
+        "/tmp/ward.sock",
+        "admin",
+        "",
+        "",
+        "",
+        "",
+        false,
+        "$root_event_1",
+    );
+    assert!(mx_prompt.contains("[Ward Bridge]"));
+    assert!(mx_prompt.contains("protocol: matrix"));
+    assert!(mx_prompt.contains("thread_root_id: $root_event_1"));
 
     let oc_cfg = HarnessConfig {
         name: "opencode".into(),
@@ -796,8 +820,13 @@ async fn api_jsonrpc_unix_socket_roundtrips() {
         .await
         .unwrap();
     assert_eq!(status["pq"], json!(true));
-    assert_eq!(status["preferred_protocol"], json!("pq"));
+    assert_eq!(
+        status["preferred_protocol"],
+        json!(core.settings.get_str("encryption.protocol"))
+    );
+    assert_eq!(status["matrix"], json!(true));
     assert_eq!(status["accounts"][0]["jid"], json!("bot@example.com"));
+    assert_eq!(status["accounts"][0]["protocol"], json!("xmpp"));
 
     let chats = client
         .call("list_chats", json!({"limit": 10}), Some(Duration::from_secs(5)))
@@ -974,9 +1003,20 @@ async fn mcp_stdio_tools_list_image_blocks_and_guest_acl() {
         .await
         .unwrap();
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 16);
     assert!(tools.iter().any(|t| t["name"] == "ward_status"));
+    assert!(tools.iter().any(|t| t["name"] == "resync_history"));
+    assert!(tools.iter().any(|t| t["name"] == "join_room"));
     assert!(tools.iter().any(|t| t["name"] == "request_tool_clearance"));
+    assert_eq!(
+        ward_bridge::mcp::tool_to_method("resync_history"),
+        Some("resync_history")
+    );
+    assert_eq!(
+        ward_bridge::mcp::tool_to_method("join_room"),
+        Some("join_room")
+    );
+    assert!(ward_bridge::mcp::ADMIN_ONLY_TOOLS.contains(&"join_room"));
 
     // get_messages includes inline base64 image block
     let gm = mcp
@@ -1068,4 +1108,266 @@ async fn mcp_stdio_tools_list_image_blocks_and_guest_acl() {
     assert!(collect_image_blocks(&json!({})).is_empty());
 
     handler.close().await;
+}
+
+#[tokio::test]
+async fn dual_protocol_matrix_and_xmpp_bridge_roundtrip() {
+    let (tmp, core, _xmpp_aid, _xmpp_chat) = setup_core_and_chat("dual").await;
+    let mx_acc = core
+        .accounts
+        .add_matrix(
+            "@bot:matrix.org",
+            "https://matrix-client.matrix.org",
+            "BRIDGE1",
+            None,
+            "none",
+            None,
+        )
+        .await
+        .unwrap();
+    let mx_chat = core
+        .chats
+        .get_or_create(
+            mx_acc.row.id,
+            "!room1:matrix.org",
+            "groupchat",
+            "Matrix Room",
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    core.chats
+        .set_encryption(mx_chat.row.id, "matrix_e2ee")
+        .await
+        .unwrap();
+
+    // Fail-closed: cannot downgrade Matrix encrypted room to plain/off
+    assert!(core.chats.set_encryption(mx_chat.row.id, "plain").await.is_err());
+
+    let handler = ApiHandler::new(core.clone(), None);
+    let status = handler.dispatch("status", json!({})).await.unwrap();
+    let accounts = status["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 2);
+    assert_eq!(accounts[0]["protocol"], json!("xmpp"));
+    assert_eq!(accounts[1]["protocol"], json!("matrix"));
+    assert_eq!(accounts[1]["jid"], json!("@bot:matrix.org"));
+    assert_eq!(accounts[1]["matrix_device_id"], json!("BRIDGE1"));
+
+    let resync = handler.dispatch("resync_history", json!({})).await.unwrap();
+    assert_eq!(resync["xmpp_messages"], json!(0));
+    assert_eq!(resync["matrix_messages"], json!(0));
+
+    let chats = handler.dispatch("list_chats", json!({"limit": 10})).await.unwrap();
+    let chat_list = chats["chats"].as_array().unwrap();
+    assert_eq!(chat_list.len(), 2);
+    assert!(chat_list.iter().any(|c| c["jid"] == "!room1:matrix.org"));
+
+    handler.close().await;
+    drop(tmp);
+}
+
+#[tokio::test]
+async fn matrix_bridge_api_routing_threads_requests_mentions_and_admin_selection() {
+    let (tmp, core, xmpp_aid, xmpp_chat) = setup_core_and_chat("mxcompat").await;
+    let mx_acc = core
+        .accounts
+        .add_matrix(
+            "@bot:matrix.org",
+            "https://matrix-client.matrix.org",
+            "MXDEV1",
+            None,
+            "none",
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Create a Matrix space chat and set room_type = "m.space"
+    let space_chat = core
+        .chats
+        .get_or_create(
+            mx_acc.row.id,
+            "!space1:matrix.org",
+            "groupchat",
+            "My Space",
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    core.chats
+        .set_option(space_chat.row.id, "room_type", json!("m.space"))
+        .await
+        .unwrap();
+
+    // Create a normal Matrix room
+    let mx_room = core
+        .chats
+        .get_or_create(
+            mx_acc.row.id,
+            "!room1:matrix.org",
+            "groupchat",
+            "General",
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let handler = ApiHandler::new(core.clone(), None);
+
+    // 1. list_chats protocol filtering + protocol/room_type/joined fields
+    let all_chats = handler.dispatch("list_chats", json!({"limit": 20})).await.unwrap();
+    let all_arr = all_chats["chats"].as_array().unwrap();
+    assert_eq!(all_arr.len(), 3);
+    let space_entry = all_arr
+        .iter()
+        .find(|c| c["jid"] == "!space1:matrix.org")
+        .unwrap();
+    assert_eq!(space_entry["protocol"], json!("matrix"));
+    assert_eq!(space_entry["room_type"], json!("m.space"));
+    assert_eq!(space_entry["joined"], json!(false));
+
+    let mx_only = handler
+        .dispatch("list_chats", json!({"protocol": "matrix"}))
+        .await
+        .unwrap();
+    assert_eq!(mx_only["chats"].as_array().unwrap().len(), 2);
+    assert!(mx_only["chats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["protocol"] == "matrix"));
+
+    let xmpp_only = handler
+        .dispatch("list_chats", json!({"protocol": "xmpp"}))
+        .await
+        .unwrap();
+    assert_eq!(xmpp_only["chats"].as_array().unwrap().len(), 1);
+    assert_eq!(xmpp_only["chats"][0]["id"], json!(xmpp_chat.row.id));
+
+    // 2. Mixed XMPP + Matrix resolve_chat / get_or_create_chat account routing
+    let sent_mx_dm = handler
+        .dispatch(
+            "send_message",
+            json!({"jid": "@peer:matrix.org", "body": "hi matrix"}),
+        )
+        .await
+        .unwrap();
+    let mx_dm_chat = core.chats.get(sent_mx_dm["chat_id"].as_i64().unwrap()).unwrap();
+    assert_eq!(mx_dm_chat.row.account_id, mx_acc.row.id);
+    assert_eq!(mx_dm_chat.row.jid, "@peer:matrix.org");
+
+    let sent_xmpp = handler
+        .dispatch(
+            "send_message",
+            json!({"jid": "bob@example.com", "body": "hi xmpp"}),
+        )
+        .await
+        .unwrap();
+    let bob_chat = core.chats.get(sent_xmpp["chat_id"].as_i64().unwrap()).unwrap();
+    assert_eq!(bob_chat.row.account_id, xmpp_aid);
+
+    // 3. send_message with thread_root_id on Matrix room
+    let threaded = handler
+        .dispatch(
+            "send_message",
+            json!({
+                "chat_id": mx_room.row.id,
+                "body": "thread reply",
+                "thread_root_id": "$root_ev_42"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(threaded["sent"]["thread_root_id"], json!("$root_ev_42"));
+    assert_eq!(threaded["sent"]["body"], json!("thread reply"));
+
+    // 4. accept_request & decline_request with `room` when bridge is None
+    core.requests
+        .add_request(
+            mx_acc.row.id,
+            "!invite1:matrix.org",
+            "Invited",
+            "muc_invite",
+            0,
+            "matrix_e2ee",
+        )
+        .await
+        .unwrap();
+    let acc_res = handler
+        .dispatch("accept_request", json!({"room": "!invite1:matrix.org"}))
+        .await
+        .unwrap();
+    assert_eq!(acc_res["ok"], json!(true));
+    assert!(core.requests.find(mx_acc.row.id, "!invite1:matrix.org").is_none());
+
+    core.requests
+        .add_request(
+            mx_acc.row.id,
+            "!invite2:matrix.org",
+            "Invited 2",
+            "muc_invite",
+            0,
+            "matrix_e2ee",
+        )
+        .await
+        .unwrap();
+    let dec_res = handler
+        .dispatch("decline_request", json!({"room": "!invite2:matrix.org"}))
+        .await
+        .unwrap();
+    assert_eq!(dec_res["ok"], json!(true));
+    assert!(core.requests.find(mx_acc.row.id, "!invite2:matrix.org").is_none());
+
+    // 5. Runner: notify_admin account selection & Matrix room_respond = "mention"
+    let cfg = BridgeConfig {
+        owners: vec!["@admin:matrix.org".into(), "admin@example.com".into()],
+        room_respond: "mention".into(),
+        ..Default::default()
+    };
+    let sock = tmp.path().join("runner.sock");
+    let runner = BridgeRunner::start(core.clone(), cfg, sock, None);
+
+    let sel_mx = runner.select_account_for_admin("@admin:matrix.org").unwrap();
+    assert_eq!(sel_mx.row.id, mx_acc.row.id);
+    let sel_xmpp = runner.select_account_for_admin("admin@example.com").unwrap();
+    assert_eq!(sel_xmpp.row.id, xmpp_aid);
+
+    assert!(runner.message_mentions_bot(&mx_room, "hello @bot:matrix.org!"));
+    assert!(runner.message_mentions_bot(&mx_room, "hey bot, check this"));
+    assert!(!runner.message_mentions_bot(&mx_room, "unrelated room chatter"));
+
+    // 6. Matrix `join` chat command recognizes !room:server and #alias:server
+    let join_usage = runner.run_command(&mx_room, "join", "not-a-room", true).await;
+    assert!(join_usage.contains("!room:server"));
+    let join_offline = runner
+        .run_command(&mx_room, "join", "#fedora:fedoraproject.org", true)
+        .await;
+    assert!(join_offline.contains("Matrix account is offline"));
+
+    // 7. MCP guest ACL blocks cross-chat jid bypass
+    let mcp = McpServer::new(handler.clone());
+    let guest_jid_bypass = mcp
+        .handle_request_with_env(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_messages",
+                    "arguments": { "jid": "alice@example.com" }
+                }
+            }),
+            "guest",
+            &mx_room.row.id.to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(guest_jid_bypass["result"]["isError"], json!(true));
+
+    runner.close().await;
+    handler.close().await;
+    drop(tmp);
 }

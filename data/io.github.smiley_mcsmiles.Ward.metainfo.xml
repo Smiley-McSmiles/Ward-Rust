@@ -5,25 +5,25 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <name>Ward</name>
-  <summary>Private messaging on the open XMPP network</summary>
+  <summary>Private messaging on XMPP and Matrix</summary>
   <developer id="io.github.smiley_mcsmiles">
     <name>Ward contributors</name>
   </developer>
   <description>
     <p>
-      Ward is a modern XMPP (Jabber) client for Linux and the BSDs. Chats are end-to-end encrypted with OMEMO
-      by default, and Ward talks to Conversations, Monal, Dino, Gajim and every other XMPP app on any server,
-      including your own.
+      Ward is a modern XMPP (Jabber) and Matrix client for Linux and the BSDs. Run XMPP and Matrix accounts
+      side by side in one native GTK 4 &amp; Libadwaita app. Chats are end-to-end encrypted by default with Ward PQ,
+      OMEMO 2, Legacy OMEMO, OpenPGP, and Matrix Olm/Megolm, and Ward interoperates with Conversations, Monal,
+      Dino, Gajim, Element, Cinny, and Ward-Android on any server.
     </p>
     <ul>
-      <li>Encrypted by default: OMEMO 2 and legacy OMEMO, with QR-code verification and clear trust decisions</li>
+      <li>Encrypted by default: Ward PQ (PQXDH + SPQR), OMEMO 2, Legacy OMEMO, and Matrix Olm/Megolm with Cross-Signing, SSSS Recovery Key &amp; Backup, and SAS/QR verification</li>
       <li>Optional OpenPGP that shares keys with GPGMan and GnuPG</li>
-      <li>Markdown messages with code highlighting, tables, quotes, spoilers and task lists</li>
-      <li>Groups and channels: invites, moderation, roles, bookmarks and group settings</li>
-      <li>Replies, reactions, edits, deleting for everyone, read receipts and typing notifications</li>
-      <li>Files and images, encrypted when the chat is</li>
-      <li>Several accounts, message requests, blocking, full-text search and history from the server</li>
-      <li>Server administration for admins, an XML console and service discovery for developers</li>
+      <li>Markdown messages with native LaTeX math, code highlighting, tables, quotes, spoilers and clickable task lists</li>
+      <li>Groups, channels, and Matrix Spaces: threads, polls, pinned messages, invites, moderation, power levels, and room settings</li>
+      <li>Replies, reactions, edits, deleting for everyone, read receipts, typing notifications, and voice/video calls (Jingle, Matrix VoIP, MatrixRTC)</li>
+      <li>Encrypted files and images, full-text search, message requests, blocking, and history sync</li>
+      <li>XMPP XEP-0050 and Matrix server administration, XML console, Matrix DevTools, and service discovery</li>
       <li>Adaptive: works on desktops, tablets and Linux phones</li>
     </ul>
   </description>
@@ -72,11 +72,27 @@
   </content_rating>
   <keywords>
     <keyword>XMPP</keyword>
+    <keyword>Matrix</keyword>
     <keyword>Jabber</keyword>
     <keyword>OMEMO</keyword>
+    <keyword>Megolm</keyword>
+    <keyword>Element</keyword>
     <keyword>Messenger</keyword>
   </keywords>
   <releases>
+    <release version="1.2.0" date="2026-12-20">
+      <description>
+        <ul>
+          <li>Add full Matrix protocol support via the custom ward-matrix crate and unified dual-protocol AccountBackend (run XMPP and Matrix accounts side-by-side, sharing ward-matrix-jni with Ward-Android)</li>
+          <li>Implement Matrix Olm/Megolm E2EE (vodozemac), Cross-Signing, SSSS Recovery Key &amp; Key Backup, interactive SAS Emoji &amp; QR verification, unverified login alerts, and permanent fail-closed encryption</li>
+          <li>Achieve Element feature parity: Spaces &amp; Groups navigation, Threads, Polls, Pinned Messages, Power Levels, Room Inspector, Matrix DevTools, Spoilers, Stickers, Locations, Link Previews, Authenticated Media, Custom Emotes, Room Tags, Server ACLs, and member context menus</li>
+          <li>Add Matrix VoIP v1 (m.call.*) and MatrixRTC / LiveKit SFU group calls alongside XMPP Jingle calls</li>
+          <li>Add Matrix Server Administration (Synapse &amp; Conduwuit/Tuwunel), custom Matrix Account Settings, and per-account accent color choosers</li>
+          <li>Extend Headless Daemon, JSON-RPC API, stdio MCP server, and AI Harness Bridge to support Matrix accounts, threads, and dual-protocol sync</li>
+          <li>Fix OIDC/MAS token refresh &amp; rotation, Sliding Sync / Sync v3 fallback, HTTP 413 upload rejection detection, XMPP RFC 6120 framing, and fail-closed encrypted edits</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.6" date="2026-12-10">
       <description>
         <ul>

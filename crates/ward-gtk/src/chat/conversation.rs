@@ -16,8 +16,8 @@ use gtk::{gdk, gio, glib, graphene, pango};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use ward_core::{
-    AccountState, AttachmentRow, ChatRuntime, CoreEvent, MessageView, MucOccupant, ScheduledRow,
-    SearchHit,
+    AccountBackend, AccountState, AttachmentRow, ChatRuntime, CoreEvent, MessageView, Protocol,
+    ScheduledRow, SearchHit,
 };
 use ward_markup::is_jumbo_emoji;
 
@@ -29,8 +29,8 @@ use crate::context::AppContext;
 use crate::models::MessageObject;
 use crate::widgets;
 
-const VIEW_WINDOW: usize = 60;
-const VIEW_WINDOW_COMPACT: usize = 160;
+const VIEW_WINDOW: usize = 150;
+const VIEW_WINDOW_COMPACT: usize = 260;
 const PREWARM_RADIUS: usize = 200;
 const PREWARM_BATCH: usize = 16;
 const PREWARM_MAX_IMAGES: usize = 24;
@@ -38,6 +38,11 @@ const PREWARM_MAX_IMAGES: usize = 24;
 fn enc_badge(state: &str) -> (&'static str, &'static str, &'static str) {
     match state {
         "pq" => ("ward-lock-symbolic", "", "Encrypted with PQ (PQXDH + SPQR)"),
+        "matrix_e2ee" => (
+            "ward-lock-symbolic",
+            "",
+            "Encrypted with Matrix Megolm (E2EE)",
+        ),
         "omemo" | "encrypted" => ("ward-lock-symbolic", "", "Encrypted with OMEMO"),
         "omemo-legacy" => (
             "ward-lock-symbolic",
@@ -52,6 +57,44 @@ fn enc_badge(state: &str) -> (&'static str, &'static str, &'static str) {
         ),
         _ => ("ward-lock-open-symbolic", "lock-off", "Not encrypted"),
     }
+}
+
+fn via_from_room(room: &str) -> Vec<String> {
+    room.split_once(':')
+        .map(|(_, s)| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default()
+}
+
+fn is_matrix_space(core: &ward_core::Core, chat: &ChatRuntime) -> bool {
+    if chat
+        .row
+        .options
+        .get("room_type")
+        .and_then(|v| v.as_str())
+        == Some("m.space")
+    {
+        return true;
+    }
+    if core
+        .accounts
+        .get(chat.row.account_id)
+        .is_some_and(|a| a.row.protocol == Protocol::Matrix)
+    {
+        let aid = chat.row.account_id;
+        let rj = chat.row.jid.clone();
+        return core
+            .db
+            .with_db(|db| {
+                Ok(db
+                    .list_matrix_rooms(aid)?
+                    .into_iter()
+                    .any(|r| r.room_id == rj && r.room_type == "m.space"))
+            })
+            .unwrap_or(false);
+    }
+    false
 }
 
 #[derive(Clone)]
@@ -85,10 +128,22 @@ struct ConvInner {
 
     search_bar: gtk::SearchBar,
     search_entry: gtk::SearchEntry,
+    server_search_btn: gtk::ToggleButton,
+    jump_date_btn: gtk::MenuButton,
     results_list: gtk::ListBox,
+    space_subtitle: gtk::Label,
+    space_spinner: adw::Spinner,
+    space_list: gtk::ListBox,
+
+    pinned_bar: gtk::Revealer,
+    pinned_label: gtk::Label,
+    pinned_jump_id: RefCell<Option<String>>,
+    tombstone_banner: gtk::Revealer,
+    tombstone_room_id: RefCell<Option<String>>,
+    read_receipts: RefCell<HashMap<String, Vec<ward_storage::MatrixReadReceiptRow>>>,
 
     split: adw::OverlaySplitView,
-    members_list: gtk::ListBox,
+    inspector: super::room_inspector::RoomInspector,
     stack: gtk::Stack,
     list_overlay: gtk::Overlay,
     scroller: gtk::ScrolledWindow,
@@ -134,6 +189,7 @@ struct ConvInner {
     user_scroll_until: Cell<i64>,
     auto_until: Cell<i64>,
     layout_until: Cell<i64>,
+    shift_cooldown_until: Cell<i64>,
     programmatic_scroll: Cell<bool>,
     unstick_timer: RefCell<Option<glib::SourceId>>,
     settle_idle: RefCell<Option<glib::SourceId>>,
@@ -149,7 +205,7 @@ struct ConvInner {
     menu_msg: RefCell<Option<MessageView>>,
     menu_selection: RefCell<String>,
     resizing_split: Cell<bool>,
-    last_banner_key: RefCell<String>,
+    last_banner_key: RefCell<Option<String>>,
 }
 
 impl ConversationView {
@@ -278,14 +334,94 @@ impl ConversationView {
         banner.set_child(Some(&banner_box));
         toolbar.add_top_bar(&banner);
 
-        // Search bar
+        // Pinned-message header bar
+        let pinned_bar = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .reveal_child(false)
+            .build();
+        let pinned_box = gtk::Box::builder()
+            .spacing(8)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(4)
+            .margin_bottom(4)
+            .css_classes(["banner"])
+            .build();
+        pinned_box.append(&gtk::Image::from_icon_name("ward-pin-symbolic"));
+        let pinned_label = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(pango::EllipsizeMode::End)
+            .css_classes(["caption"])
+            .build();
+        let pinned_jump_btn = gtk::Button::builder()
+            .label("Jump")
+            .css_classes(["flat", "caption"])
+            .build();
+        let pinned_all_btn = gtk::Button::builder()
+            .label("View All")
+            .css_classes(["flat", "caption"])
+            .build();
+        pinned_box.append(&pinned_label);
+        pinned_box.append(&pinned_jump_btn);
+        pinned_box.append(&pinned_all_btn);
+        pinned_bar.set_child(Some(&pinned_box));
+        toolbar.add_top_bar(&pinned_bar);
+
+        // Non-dismissible Tombstone upgrade banner
+        let tombstone_banner = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .reveal_child(false)
+            .build();
+        let tomb_box = gtk::Box::builder()
+            .spacing(8)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(6)
+            .margin_bottom(6)
+            .css_classes(["banner", "warning"])
+            .build();
+        tomb_box.append(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+        tomb_box.append(
+            &gtk::Label::builder()
+                .label("This room has been upgraded to a newer version.")
+                .xalign(0.0)
+                .hexpand(true)
+                .css_classes(["heading", "caption"])
+                .build(),
+        );
+        let tomb_go_btn = gtk::Button::builder()
+            .label("Go to New Room")
+            .css_classes(["suggested-action", "pill", "caption"])
+            .build();
+        tomb_box.append(&tomb_go_btn);
+        tombstone_banner.set_child(Some(&tomb_box));
+        toolbar.add_top_bar(&tombstone_banner);
+
+        // Search bar + Server Search toggle + Jump-to-Date calendar picker
         let search_bar = gtk::SearchBar::builder().show_close_button(true).build();
+        let search_box = gtk::Box::builder().spacing(6).hexpand(true).build();
         let search_entry = gtk::SearchEntry::builder()
             .hexpand(true)
             .placeholder_text("Search this chat (from: has:file before: after:)")
             .build();
         search_entry.set_search_delay(80);
-        search_bar.set_child(Some(&search_entry));
+        let server_search_btn = gtk::ToggleButton::builder()
+            .label("Server")
+            .tooltip_text("Search on Matrix homeserver")
+            .css_classes(["flat", "caption"])
+            .visible(false)
+            .build();
+        let jump_date_btn = gtk::MenuButton::builder()
+            .icon_name("x-office-calendar-symbolic")
+            .tooltip_text("Jump to date…")
+            .css_classes(["flat", "circular"])
+            .visible(false)
+            .build();
+        search_box.append(&search_entry);
+        search_box.append(&server_search_btn);
+        search_box.append(&jump_date_btn);
+        search_bar.set_child(Some(&search_box));
         search_bar.connect_entry(&search_entry);
         search_button
             .bind_property("active", &search_bar, "search-mode-enabled")
@@ -400,6 +536,66 @@ impl ConversationView {
             .child(&list_overlay)
             .build();
 
+        let space_header = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(10)
+            .build();
+        space_header.append(
+            &gtk::Image::builder()
+                .icon_name("folder-symbolic")
+                .pixel_size(22)
+                .build(),
+        );
+        let space_title = gtk::Label::builder()
+            .label("Space Rooms")
+            .xalign(0.0)
+            .hexpand(true)
+            .css_classes(["title-2"])
+            .build();
+        space_header.append(&space_title);
+        let space_spinner = adw::Spinner::builder()
+            .width_request(20)
+            .height_request(20)
+            .visible(false)
+            .build();
+        space_header.append(&space_spinner);
+        let space_refresh = gtk::Button::builder()
+            .icon_name("view-refresh-symbolic")
+            .css_classes(["flat"])
+            .tooltip_text("Refresh Space rooms")
+            .build();
+        space_header.append(&space_refresh);
+        let space_subtitle = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(pango::WrapMode::WordChar)
+            .css_classes(["dim-label"])
+            .build();
+        let space_list = gtk::ListBox::builder()
+            .css_classes(["boxed-list"])
+            .selection_mode(gtk::SelectionMode::None)
+            .build();
+        let space_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .margin_start(16)
+            .margin_end(16)
+            .margin_top(16)
+            .margin_bottom(16)
+            .build();
+        space_box.append(&space_header);
+        space_box.append(&space_subtitle);
+        space_box.append(&space_list);
+        let space_clamp = adw::Clamp::builder()
+            .maximum_size(720)
+            .child(&space_box)
+            .build();
+        let space_sc = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&space_clamp)
+            .build();
+
         let stack = gtk::Stack::builder()
             .transition_type(gtk::StackTransitionType::Crossfade)
             .vexpand(true)
@@ -407,25 +603,18 @@ impl ConversationView {
         stack.add_named(&reveal, Some("messages"));
         stack.add_named(&empty_page, Some("empty"));
         stack.add_named(&results_sc, Some("results"));
+        stack.add_named(&space_sc, Some("space"));
 
-        // Members sidebar
-        let members_list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .css_classes(["navigation-sidebar", "members-panel"])
-            .build();
-        let members_sc = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vexpand(true)
-            .child(&members_list)
-            .build();
+        // Unified RoomInspector sidebar
+        let inspector = super::room_inspector::RoomInspector::new(Arc::clone(&ctx));
 
         let split = adw::OverlaySplitView::builder()
             .sidebar_position(gtk::PackType::End)
             .show_sidebar(false)
-            .max_sidebar_width(300.0)
-            .min_sidebar_width(220.0)
+            .max_sidebar_width(320.0)
+            .min_sidebar_width(240.0)
             .content(&stack)
-            .sidebar(&members_sc)
+            .sidebar(inspector.widget())
             .build();
         toolbar.set_content(Some(&split));
 
@@ -479,9 +668,20 @@ impl ConversationView {
             typing_label,
             search_bar: search_bar.clone(),
             search_entry: search_entry.clone(),
+            server_search_btn: server_search_btn.clone(),
+            jump_date_btn: jump_date_btn.clone(),
             results_list: results_list.clone(),
+            space_subtitle,
+            space_spinner,
+            space_list,
+            pinned_bar,
+            pinned_label,
+            pinned_jump_id: RefCell::new(None),
+            tombstone_banner,
+            tombstone_room_id: RefCell::new(None),
+            read_receipts: RefCell::new(HashMap::new()),
             split: split.clone(),
-            members_list,
+            inspector: inspector.clone(),
             stack,
             list_overlay: list_overlay.clone(),
             scroller: scroller.clone(),
@@ -524,6 +724,7 @@ impl ConversationView {
             user_scroll_until: Cell::new(0),
             auto_until: Cell::new(0),
             layout_until: Cell::new(0),
+            shift_cooldown_until: Cell::new(0),
             programmatic_scroll: Cell::new(false),
             unstick_timer: RefCell::new(None),
             settle_idle: RefCell::new(None),
@@ -536,9 +737,19 @@ impl ConversationView {
             menu_msg: RefCell::new(None),
             menu_selection: RefCell::new(String::new()),
             resizing_split: Cell::new(false),
-            last_banner_key: RefCell::new(String::new()),
+            last_banner_key: RefCell::new(None),
         });
         *inner.self_weak.borrow_mut() = Rc::downgrade(&inner);
+        {
+            let iw = Rc::downgrade(&inner);
+            space_refresh.connect_clicked(move |_| {
+                if let Some(i) = iw.upgrade()
+                    && let Some(ch) = i.chat.borrow().clone()
+                {
+                    i.refresh_space_children(&ch);
+                }
+            });
+        }
 
         // Build composer wired to ConvInner
         let composer = Composer::new(
@@ -593,6 +804,90 @@ impl ConversationView {
         );
         root.append(composer.widget());
         *inner.composer.borrow_mut() = Some(composer);
+        {
+            let iw = Rc::downgrade(&inner);
+            inspector.set_on_mention(move |txt| {
+                if let Some(i) = iw.upgrade()
+                    && let Some(ref c) = *i.composer.borrow()
+                {
+                    c.insert_text(txt);
+                }
+            });
+            let iw = Rc::downgrade(&inner);
+            inspector.set_on_jump_to(move |ev_id| {
+                if let Some(i) = iw.upgrade() {
+                    if let Some(id_str) = ev_id.strip_prefix("#id:")
+                        && let Ok(mid) = id_str.parse::<i64>()
+                    {
+                        i.on_jump_to(mid, "");
+                    } else {
+                        i.on_jump_to(0, ev_id);
+                    }
+                }
+            });
+            let iw = Rc::downgrade(&inner);
+            inspector.set_on_pinned_changed(move || {
+                if let Some(i) = iw.upgrade() {
+                    i.refresh_pinned_bar();
+                }
+            });
+            let iw = Rc::downgrade(&inner);
+            pinned_jump_btn.connect_clicked(move |_| {
+                if let Some(i) = iw.upgrade()
+                    && let Some(ref eid) = *i.pinned_jump_id.borrow()
+                {
+                    i.on_jump_to(0, eid);
+                }
+            });
+            let iw = Rc::downgrade(&inner);
+            pinned_all_btn.connect_clicked(move |_| {
+                if let Some(i) = iw.upgrade() {
+                    i.split.set_show_sidebar(true);
+                    i.inspector.open_pinned();
+                }
+            });
+            let iw = Rc::downgrade(&inner);
+            tomb_go_btn.connect_clicked(move |_| {
+                if let Some(i) = iw.upgrade() {
+                    i.go_to_upgraded_room();
+                }
+            });
+            // Jump-to-date calendar popover
+            {
+                let pop = gtk::Popover::new();
+                let cal = gtk::Calendar::new();
+                let apply_btn = gtk::Button::builder()
+                    .label("Jump to Date")
+                    .css_classes(["suggested-action"])
+                    .margin_top(6)
+                    .build();
+                let bx = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Vertical)
+                    .spacing(4)
+                    .margin_start(6)
+                    .margin_end(6)
+                    .margin_top(6)
+                    .margin_bottom(6)
+                    .build();
+                bx.append(&cal);
+                bx.append(&apply_btn);
+                pop.set_child(Some(&bx));
+                jump_date_btn.set_popover(Some(&pop));
+
+                let iw = Rc::downgrade(&inner);
+                let pop_w = pop.downgrade();
+                apply_btn.connect_clicked(move |_| {
+                    if let Some(p) = pop_w.upgrade() {
+                        p.popdown();
+                    }
+                    if let Some(i) = iw.upgrade() {
+                        let dt = cal.date();
+                        let ts_ms = (dt.to_unix().max(0) as u64) * 1000;
+                        i.jump_to_timestamp(ts_ms);
+                    }
+                });
+            }
+        }
 
         // Setup factory
         {
@@ -720,10 +1015,29 @@ impl ConversationView {
             scroll_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
             let iw = Rc::downgrade(&inner);
             scroll_ctrl.connect_scroll(move |_, _, dy| {
-                if dy < 0.0
-                    && let Some(i) = iw.upgrade()
-                {
-                    i.mark_user_scroll();
+                if let Some(i) = iw.upgrade() {
+                    if dy < 0.0 {
+                        i.mark_user_scroll();
+                        if i.vadj.value() <= 2.0 {
+                            if i.vadj.upper() <= i.vadj.page_size() + 1.0 {
+                                if !i.loading_older.get()
+                                    && let Some(ref ch) = *i.chat.borrow()
+                                    && i.ctx.core.chats.has_more_history(ch.row.id)
+                                {
+                                    i.load_older(true);
+                                }
+                            } else {
+                                i.try_scroll_up_wall();
+                            }
+                        }
+                    } else if dy > 0.0
+                        && !i.at_tail()
+                        && i.vadj.upper() > i.vadj.page_size()
+                        && i.vadj.value() + i.vadj.page_size() >= i.vadj.upper() - 2.0
+                        && glib::monotonic_time() > i.shift_cooldown_until.get()
+                    {
+                        i.shift_window_down();
+                    }
                 }
                 glib::Propagation::Proceed
             });
@@ -1110,6 +1424,11 @@ impl ConvInner {
                 c.start_reply(m);
             }
         });
+        add_msg_act!("reply-thread", |i: &Rc<ConvInner>, m: &MessageView| {
+            if let Some(ref c) = *i.composer.borrow() {
+                c.start_thread(m);
+            }
+        });
         add_msg_act!("copy", |i: &Rc<ConvInner>, m: &MessageView| {
             let sel = i.menu_selection.borrow().clone();
             let text = if sel.is_empty() { &m.row.body } else { &sel };
@@ -1167,9 +1486,28 @@ impl ConvInner {
             if let Some(ref ch) = *i.chat.borrow()
                 && let Some(ref sid) = m.row.stanza_id
             {
-                let uri = format!("xmpp:{}?join;id={sid}", ch.row.jid);
-                widgets::copy_text(&i.root, Some(&i.ctx), &uri, None);
+                let is_matrix = i
+                    .ctx
+                    .core
+                    .accounts
+                    .get(ch.row.account_id)
+                    .is_some_and(|a| a.row.protocol == Protocol::Matrix);
+                let uri = if is_matrix {
+                    format!("https://matrix.to/#/{}/{}", ch.row.jid, sid)
+                } else {
+                    format!("xmpp:{}?join;id={sid}", ch.row.jid)
+                };
+                widgets::copy_text(&i.root, Some(&i.ctx), &uri, Some("Link copied"));
             }
+        });
+        add_msg_act!("toggle-pin", |i: &Rc<ConvInner>, m: &MessageView| {
+            i.toggle_pin_message(&m);
+        });
+        add_msg_act!("view-source", |i: &Rc<ConvInner>, m: &MessageView| {
+            i.show_event_source_dialog(&m);
+        });
+        add_msg_act!("report", |i: &Rc<ConvInner>, m: &MessageView| {
+            i.show_report_message_dialog(&m);
         });
 
         for (name, is_save) in [("save-attachment", true), ("open-attachment", false)] {
@@ -1211,6 +1549,9 @@ impl ConvInner {
 
         add_chat_act!("details", |i: &Rc<ConvInner>, ch: ChatRuntime| {
             i.ctx.open_details(ch.row.id);
+        });
+        add_chat_act!("devtools", |i: &Rc<ConvInner>, ch: ChatRuntime| {
+            crate::devtools::show_devtools_dialog(Arc::clone(&i.ctx), ch.row.id);
         });
         add_chat_act!("devices", |i: &Rc<ConvInner>, ch: ChatRuntime| {
             i.ctx.open_trust(ch.row.account_id, &ch.row.jid);
@@ -1286,7 +1627,7 @@ impl ConvInner {
         self.selected_ids.borrow_mut().clear();
         self.first_unread_id.set(0);
         self.highlight_id.set(0);
-        self.last_banner_key.borrow_mut().clear();
+        *self.last_banner_key.borrow_mut() = None;
         self.ctx.core.set_viewing(None);
         if let Some(ref comp) = *self.composer.borrow() {
             comp.set_chat(None);
@@ -1294,12 +1635,20 @@ impl ConvInner {
         self.refresh_scheduled();
         self.typing_banner.set_reveal_child(false);
         self.banner.set_reveal_child(false);
-        self.last_banner_key.borrow_mut().clear();
+        self.pinned_bar.set_reveal_child(false);
+        *self.pinned_jump_id.borrow_mut() = None;
+        self.tombstone_banner.set_reveal_child(false);
+        *self.tombstone_room_id.borrow_mut() = None;
+        self.read_receipts.borrow_mut().clear();
+        self.server_search_btn.set_visible(false);
+        self.jump_date_btn.set_visible(false);
+        *self.last_banner_key.borrow_mut() = None;
         self.call_button.set_visible(false);
         self.video_call_button.set_visible(false);
         self.members_button.set_visible(false);
         self.invite_button.set_visible(false);
         self.split.set_show_sidebar(false);
+        self.inspector.set_chat(None);
     }
 
     fn cancel_timers(&self) {
@@ -1374,8 +1723,18 @@ impl ConvInner {
             return;
         }
         let Some(chat) = self.ctx.core.chats.get(chat_id) else {
+            tracing::debug!(chat_id, "open_chat: chat not found");
             return;
         };
+        tracing::info!(
+            chat_id = chat.row.id,
+            account_id = chat.row.account_id,
+            jid = %chat.row.jid,
+            name = %chat.row.name,
+            joined = chat.joined,
+            is_group = chat.is_group(),
+            "open_chat"
+        );
 
         self.hide_hover_bar();
         if let Some(ref comp) = *self.composer.borrow() {
@@ -1394,26 +1753,36 @@ impl ConvInner {
         self.selected_ids.borrow_mut().clear();
         self.first_unread_id.set(0);
         self.highlight_id.set(0);
-        self.last_banner_key.borrow_mut().clear();
+        *self.last_banner_key.borrow_mut() = None;
         self.last_value.set(0.0);
         self.auto_until.set(0);
         self.layout_until.set(0);
+        self.shift_cooldown_until.set(0);
         self.set_new_msg_pill(0);
+        self.ctx.core.chats.reset_remote_exhausted(chat_id);
 
         self.update_header();
         self.update_banner();
         self.update_menu();
         self.update_call_buttons();
         self.update_typing_banner();
-        self.refresh_members();
+        self.inspector.set_chat(Some(chat.clone()));
 
+        let is_matrix = self
+            .ctx
+            .core
+            .accounts
+            .get(chat.row.account_id)
+            .is_some_and(|a| a.row.protocol == Protocol::Matrix);
         let is_group = chat.is_group();
-        self.members_button.set_visible(is_group);
+        self.members_button.set_visible(is_group || is_matrix);
+        self.server_search_btn.set_visible(is_matrix);
+        self.jump_date_btn.set_visible(is_matrix);
         self.invite_button
             .set_visible(is_group && !self.ctx.is_narrow());
         self.resizing_split.set(true);
         self.split.set_show_sidebar(
-            is_group
+            (is_group || is_matrix)
                 && self.ctx.core.settings.get_bool("ui.members_panel")
                 && !self.ctx.is_narrow(),
         );
@@ -1422,10 +1791,19 @@ impl ConvInner {
         if let Some(ref comp) = *self.composer.borrow() {
             comp.set_chat(Some(chat.clone()));
         }
+        self.refresh_pinned_bar();
+        self.refresh_tombstone_banner();
+        self.refresh_read_receipts();
         self.refresh_scheduled();
         self.search_button.set_active(false);
         self.prepare_animate_in();
-        self.stack.set_visible_child_name("messages");
+        let is_space = is_matrix_space(&self.ctx.core, &chat);
+        if is_space {
+            self.stack.set_visible_child_name("space");
+            self.refresh_space_children(&chat);
+        } else {
+            self.stack.set_visible_child_name("messages");
+        }
 
         let ctx = Arc::clone(&self.ctx);
         let core = Arc::clone(&ctx.core);
@@ -1434,7 +1812,7 @@ impl ConvInner {
         ctx.spawn_bg(
             async move {
                 let cached = core.chats.cached_messages(chat_id);
-                if cached.is_empty() {
+                if cached.is_empty() || !core.chats.has_loaded_page(chat_id) {
                     core.chats.load_page(chat_id, limit).await.unwrap_or_default()
                 } else {
                     cached
@@ -1447,8 +1825,259 @@ impl ConvInner {
                 if i.open_seq.get() != seq {
                     return;
                 }
-                i.finish_open_chat(chat, views, center_msg_id);
+                let views_empty = views.is_empty();
+                i.finish_open_chat(chat.clone(), views, center_msg_id);
                 i.animate_chat_in(seq);
+
+                if i.ctx
+                    .core
+                    .accounts
+                    .get(chat.row.account_id)
+                    .is_some_and(|a| a.row.protocol == Protocol::Matrix)
+                {
+                    let raw_name = chat.row.name.is_empty()
+                        || chat.row.name.starts_with('!')
+                        || chat.row.name == chat.row.jid;
+                    let missing_dm_avatar = !chat.is_group() && chat.avatar.is_empty();
+                    if raw_name || !chat.joined || views_empty || missing_dm_avatar {
+                        i.trigger_matrix_hydration(
+                            chat.row.id,
+                            chat.row.account_id,
+                            chat.row.jid.clone(),
+                            seq,
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    fn trigger_matrix_hydration(
+        self: &Rc<Self>,
+        chat_id: i64,
+        account_id: i64,
+        room_id: String,
+        seq: u64,
+    ) {
+        let Some(mx) = self
+            .ctx
+            .core
+            .backends
+            .get_matrix(account_id)
+            .filter(|m| m.online())
+        else {
+            tracing::debug!(chat_id, account_id, room_id = %room_id, "trigger_matrix_hydration skipped (offline)");
+            return;
+        };
+        tracing::debug!(chat_id, account_id, room_id = %room_id, seq, "trigger_matrix_hydration starting");
+        let core = Arc::clone(&self.ctx.core);
+        let iw = Rc::downgrade(self);
+        let limit = self.window_size().max(80);
+        self.ctx.spawn_bg(
+            async move {
+                let _ = mx.hydrate_room(&room_id).await;
+                let fresh_chat = core.chats.get(chat_id);
+                let cached = core.chats.cached_messages(chat_id);
+                let msgs = if cached.is_empty() {
+                    core.chats.load_page(chat_id, limit).await.unwrap_or_default()
+                } else {
+                    cached
+                };
+                (fresh_chat, msgs)
+            },
+            move |(fresh_chat, msgs)| {
+                let Some(i) = iw.upgrade() else {
+                    return;
+                };
+                if i.open_seq.get() != seq {
+                    return;
+                }
+                tracing::debug!(chat_id, msg_count = msgs.len(), "trigger_matrix_hydration finished");
+                if let Some(fresh) = fresh_chat {
+                    let was_space = i
+                        .chat
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|c| is_matrix_space(&i.ctx.core, c));
+                    *i.chat.borrow_mut() = Some(fresh.clone());
+                    i.update_header();
+                    i.update_banner();
+                    i.update_menu();
+                    i.inspector.refresh();
+                    if is_matrix_space(&i.ctx.core, &fresh) && !was_space {
+                        i.stack.set_visible_child_name("space");
+                        i.refresh_space_children(&fresh);
+                    }
+                }
+                if i.all_messages.borrow().is_empty() && !msgs.is_empty() {
+                    *i.all_messages.borrow_mut() = msgs;
+                    i.reset_view_window(true, None);
+                    i.update_empty();
+                    i.scroll_to_bottom(true);
+                }
+            },
+        );
+    }
+
+    fn refresh_space_children(self: &Rc<Self>, chat: &ChatRuntime) {
+        while let Some(ch) = self.space_list.first_child() {
+            self.space_list.remove(&ch);
+        }
+        let subtitle = if chat.subject.trim().is_empty() {
+            "Browse and join rooms in this Matrix Space.".to_string()
+        } else {
+            chat.subject.trim().to_string()
+        };
+        self.space_subtitle.set_text(&subtitle);
+        self.space_spinner.set_visible(true);
+
+        let seq = self.open_seq.get();
+        let aid = chat.row.account_id;
+        let space_id = chat.row.jid.clone();
+        let core = Arc::clone(&self.ctx.core);
+        let iw = Rc::downgrade(self);
+        self.ctx.spawn_bg(
+            async move {
+                let mut children: Vec<ward_matrix::types::SpaceChildInfo> = Vec::new();
+                if let Some(mx) = core.backends.get_matrix(aid).filter(|m| m.online())
+                    && let Ok(list) = mx.get_space_children(&space_id).await
+                {
+                    children = list;
+                }
+                if children.is_empty() {
+                    let sp_id = space_id.clone();
+                    if let Ok(rows) = core
+                        .db
+                        .run(move |db| db.list_matrix_space_children(aid, &sp_id))
+                        .await
+                    {
+                        for r in rows {
+                            if r.child_room_id != space_id {
+                                children.push(ward_matrix::types::SpaceChildInfo {
+                                    room_id: r.child_room_id,
+                                    via: Vec::new(),
+                                    order: Some(r.order_key),
+                                    suggested: r.suggested,
+                                    room_type: None,
+                                    name: None,
+                                    topic: None,
+                                    num_joined_members: 0,
+                                    children_state: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+                let chats = core.chats.list();
+                children
+                    .into_iter()
+                    .filter(|c| c.room_id != space_id)
+                    .map(|c| {
+                        let existing = chats.iter().find(|ch| {
+                            ch.row.account_id == aid && ch.row.jid == c.room_id && ch.joined
+                        });
+                        let existing_id = existing.map(|ch| ch.row.id);
+                        (c, existing_id)
+                    })
+                    .collect::<Vec<_>>()
+            },
+            move |items| {
+                let Some(i) = iw.upgrade() else {
+                    return;
+                };
+                if i.open_seq.get() != seq {
+                    return;
+                }
+                i.space_spinner.set_visible(false);
+                while let Some(ch) = i.space_list.first_child() {
+                    i.space_list.remove(&ch);
+                }
+                if items.is_empty() {
+                    let row = adw::ActionRow::builder()
+                        .title("No child rooms found")
+                        .subtitle("This Space has no listed rooms yet.")
+                        .build();
+                    i.space_list.append(&row);
+                    return;
+                }
+                for (info, existing_id) in items {
+                    let raw_title = info
+                        .name
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&info.room_id);
+                    let mut sub_parts = Vec::new();
+                    if info.room_type.as_deref() == Some("m.space") {
+                        sub_parts.push("Space".to_string());
+                    }
+                    if info.num_joined_members > 0 {
+                        sub_parts.push(format!("{} members", info.num_joined_members));
+                    }
+                    if let Some(ref topic) = info.topic
+                        && !topic.trim().is_empty()
+                    {
+                        sub_parts.push(topic.trim().to_string());
+                    }
+                    let sub_text = sub_parts.join(" · ");
+                    let row = adw::ActionRow::builder()
+                        .title(widgets::escape(raw_title))
+                        .subtitle(widgets::escape(&sub_text))
+                        .build();
+                    if let Some(cid) = existing_id {
+                        let btn = gtk::Button::builder()
+                            .label("Open")
+                            .valign(gtk::Align::Center)
+                            .build();
+                        let ctx = Arc::clone(&i.ctx);
+                        btn.connect_clicked(move |_| {
+                            ctx.open_chat(cid, None);
+                        });
+                        row.add_suffix(&btn);
+                    } else {
+                        let btn = gtk::Button::builder()
+                            .label("Join")
+                            .css_classes(["suggested-action"])
+                            .valign(gtk::Align::Center)
+                            .build();
+                        let ctx = Arc::clone(&i.ctx);
+                        let rid = info.room_id.clone();
+                        let via = if info.via.is_empty() {
+                            via_from_room(&rid)
+                        } else {
+                            info.via.clone()
+                        };
+                        btn.connect_clicked(move |b| {
+                            let Some(mx) = ctx
+                                .core
+                                .backends
+                                .get_matrix(aid)
+                                .filter(|m| m.online())
+                            else {
+                                ctx.toast("Not connected");
+                                return;
+                            };
+                            b.set_sensitive(false);
+                            let b_c = b.clone();
+                            let ctx_c = Arc::clone(&ctx);
+                            let rid_c = rid.clone();
+                            let via_c = via.clone();
+                            ctx.spawn_bg(
+                                async move { mx.join_room_with_via(&rid_c, &via_c).await },
+                                move |res| {
+                                    b_c.set_sensitive(true);
+                                    match res {
+                                        Ok((_, joined_chat)) => {
+                                            ctx_c.open_chat(joined_chat.row.id, None);
+                                        }
+                                        Err(e) => ctx_c.toast(&e.to_string()),
+                                    }
+                                },
+                            );
+                        });
+                        row.add_suffix(&btn);
+                    }
+                    i.space_list.append(&row);
+                }
             },
         );
     }
@@ -1569,6 +2198,7 @@ impl ConvInner {
                 .collect()
         };
         self.view_store.splice(0, 0, &items);
+        self.shift_cooldown_until.set(glib::monotonic_time() + 200_000);
         self.schedule_prewarm(true);
         true
     }
@@ -1602,8 +2232,27 @@ impl ConvInner {
         };
         self.view_store
             .splice(self.view_store.n_items(), 0, &items);
+        self.shift_cooldown_until.set(glib::monotonic_time() + 200_000);
         self.schedule_prewarm(false);
         true
+    }
+
+    fn try_scroll_up_wall(self: &Rc<Self>) {
+        let now = glib::monotonic_time();
+        if self.stick.get()
+            || now <= self.auto_until.get()
+            || now <= self.shift_cooldown_until.get()
+        {
+            return;
+        }
+        if !self.shift_window_up()
+            && !self.loading_older.get()
+            && let Some(ref ch) = *self.chat.borrow()
+            && self.ctx.core.chats.has_more_history(ch.row.id)
+        {
+            self.cancel_kinetic();
+            self.load_older(true);
+        }
     }
 
     fn schedule_prewarm(self: &Rc<Self>, prefetch: bool) {
@@ -1756,12 +2405,17 @@ impl ConvInner {
                     .load_older(cid, win_sz)
                     .await
                     .unwrap_or_default();
-                if loaded.is_empty() && core.history.fetch_older(&chat).await {
-                    loaded = core
-                        .chats
-                        .load_older(cid, win_sz)
-                        .await
-                        .unwrap_or_default();
+                if loaded.is_empty() {
+                    if core.history.fetch_older(&chat).await {
+                        loaded = core
+                            .chats
+                            .load_older(cid, win_sz)
+                            .await
+                            .unwrap_or_default();
+                    }
+                    if loaded.is_empty() {
+                        core.chats.mark_remote_exhausted(cid);
+                    }
                 }
                 loaded
             },
@@ -1791,8 +2445,8 @@ impl ConvInner {
                             i.view_offset.set(i.view_offset.get() + add_count);
                         }
                     }
-                    i.update_empty();
                 }
+                i.update_empty();
                 if was_stuck && i.stick.get() {
                     i.scroll_to_bottom(true);
                 } else if shift_up && loaded_len > 0 {
@@ -1917,19 +2571,16 @@ impl ConvInner {
         // Scroll-wall window shifting
         if !self.stick.get()
             && upper > page_size
-            && value <= 2.0
-            && now > self.auto_until.get()
-            && (now <= self.user_scroll_until.get() || value < previous - 0.5)
+            && value <= 120.0
+            && value < previous
         {
-            if !self.shift_window_up()
-                && !self.loading_older.get()
-                && let Some(ref ch) = *self.chat.borrow()
-                && self.ctx.core.chats.has_more_history(ch.row.id)
-            {
-                self.cancel_kinetic();
-                self.load_older(true);
-            }
-        } else if !self.at_tail() && upper > page_size && value + page_size >= upper - 2.0 {
+            self.try_scroll_up_wall();
+        } else if !self.at_tail()
+            && upper > page_size
+            && value + page_size >= upper - 120.0
+            && value > previous
+            && now > self.shift_cooldown_until.get()
+        {
             self.shift_window_down();
         }
     }
@@ -2044,6 +2695,15 @@ impl ConvInner {
         if self.stack.visible_child_name().as_deref() == Some("results") {
             return;
         }
+        if self
+            .chat
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| is_matrix_space(&self.ctx.core, c))
+        {
+            self.stack.set_visible_child_name("space");
+            return;
+        }
         let empty = self.all_messages.borrow().is_empty()
             && self
                 .chat
@@ -2055,6 +2715,12 @@ impl ConvInner {
     }
 
     // ------------------------------------------------------------------ core events
+
+    fn refresh_visible_avatars(&self) {
+        for r in self.rows_by_msg_id.borrow().values() {
+            r.refresh_avatar();
+        }
+    }
 
     fn on_core_event(self: &Rc<Self>, ev: &CoreEvent) {
         match ev {
@@ -2072,6 +2738,7 @@ impl ConvInner {
                     self.update_menu();
                     self.update_call_buttons();
                     self.update_typing_banner();
+                    self.refresh_visible_avatars();
                 }
             }
             CoreEvent::ChatRemoved(cid) => {
@@ -2088,9 +2755,12 @@ impl ConvInner {
                     .as_ref()
                     .is_some_and(|c| c.row.account_id == *account_id);
                 if is_current_acc {
+                    *self.last_banner_key.borrow_mut() = None;
                     self.update_header();
                     self.update_banner();
+                    self.refresh_visible_avatars();
                 }
+                self.inspector.on_core_event(ev);
             }
             CoreEvent::ContactUpdated(c) => {
                 let matching_id = self
@@ -2105,6 +2775,7 @@ impl ConvInner {
                     }
                     self.update_header();
                     self.update_call_buttons();
+                    self.refresh_visible_avatars();
                 }
             }
             CoreEvent::TypingChanged { chat_id, .. } => {
@@ -2127,7 +2798,8 @@ impl ConvInner {
                     }
                     self.update_header();
                     self.update_banner();
-                    self.refresh_members();
+                    self.refresh_visible_avatars();
+                    self.inspector.on_core_event(ev);
                 }
             }
             CoreEvent::ScheduledChanged => {
@@ -2407,10 +3079,58 @@ impl ConvInner {
         };
         self.enc_button.set_tooltip_text(Some(&tip));
 
+        // MSC4153 trust shield on Matrix DM headers
+        if !group
+            && enc_state == "matrix_e2ee"
+            && let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id)
+        {
+            let eb_w = self.enc_button.downgrade();
+            let room_id = chat.row.jid.clone();
+            self.ctx.spawn_bg(
+                async move {
+                    let peer = mx
+                        .members_for_room(&room_id)
+                        .into_iter()
+                        .find(|m| Some(m.real_jid.as_str()) != mx.own_user_id().as_deref())
+                        .map(|m| m.real_jid)
+                        .unwrap_or_else(|| room_id.clone());
+                    mx.evaluate_user_trust(&peer).await.ok()
+                },
+                move |res| {
+                    if let Some(trust) = res
+                        && let Some(eb) = eb_w.upgrade()
+                    {
+                        match trust {
+                            ward_matrix::crypto::cross_signing::UserTrustLevel::Verified => {
+                                eb.set_icon_name("ward-shield-verified-symbolic");
+                                eb.set_tooltip_text(Some(
+                                    "Encrypted with Matrix E2EE · Verified (MSC4153)",
+                                ));
+                            }
+                            ward_matrix::crypto::cross_signing::UserTrustLevel::IdentityChanged => {
+                                eb.set_icon_name("ward-shield-off-symbolic");
+                                eb.add_css_class("trust-distrusted");
+                                eb.set_tooltip_text(Some(
+                                    "Encrypted with Matrix E2EE · Identity Changed!",
+                                ));
+                            }
+                            ward_matrix::crypto::cross_signing::UserTrustLevel::Unverified => {
+                                eb.set_icon_name("ward-shield-warning-symbolic");
+                                eb.add_css_class("trust-undecided");
+                                eb.set_tooltip_text(Some(
+                                    "Encrypted with Matrix E2EE · Unverified",
+                                ));
+                            }
+                        }
+                    }
+                },
+            );
+        }
+
         let meth = self.ctx.core.e2e.method(chat);
         let enc_cls = if meth == "none" || enc_state == "plain" {
             "enc-plain"
-        } else if meth == "pq" {
+        } else if meth == "pq" || meth == "matrix_e2ee" || enc_state == "matrix_e2ee" {
             "enc-pq"
         } else {
             "enc-omemo"
@@ -2444,19 +3164,32 @@ impl ConvInner {
             self.video_call_button.set_visible(false);
             return;
         };
+        let is_matrix = self
+            .ctx
+            .core
+            .accounts
+            .get(chat.row.account_id)
+            .is_some_and(|a| a.row.protocol == Protocol::Matrix);
         let contact = self
             .ctx
             .core
             .roster
             .contacts
             .get(chat.row.account_id, &chat.row.jid);
-        let show = !chat.is_group()
-            && self.ctx.core.settings.get_bool("calls.enabled")
-            && contact.is_some();
+        let calls_enabled = self.ctx.core.settings.get_bool("calls.enabled");
+        let show = calls_enabled && (is_matrix || (!chat.is_group() && contact.is_some()));
         self.call_button.set_visible(show);
         self.video_call_button.set_visible(show);
         if show {
-            let online = contact.as_ref().is_some_and(|c| c.show != "offline");
+            let online = if is_matrix {
+                self.ctx
+                    .core
+                    .accounts
+                    .get(chat.row.account_id)
+                    .is_some_and(|a| a.state == AccountState::Online)
+            } else {
+                contact.as_ref().is_some_and(|c| c.show != "offline")
+            };
             self.call_button.set_sensitive(online);
             self.video_call_button.set_sensitive(online);
             let name = if chat.row.name.is_empty() {
@@ -2465,12 +3198,24 @@ impl ConvInner {
                 &chat.row.name
             };
             let call_tip = if online {
-                "Start an audio call".to_string()
+                if is_matrix && chat.is_group() {
+                    "Join MatrixRTC audio call".to_string()
+                } else {
+                    "Start an audio call".to_string()
+                }
+            } else if is_matrix {
+                "Account is offline".to_string()
             } else {
                 format!("{name} is offline")
             };
             let vcall_tip = if online {
-                "Start a video call".to_string()
+                if is_matrix && chat.is_group() {
+                    "Join MatrixRTC video call".to_string()
+                } else {
+                    "Start a video call".to_string()
+                }
+            } else if is_matrix {
+                "Account is offline".to_string()
             } else {
                 format!("{name} is offline")
             };
@@ -2479,13 +3224,24 @@ impl ConvInner {
         }
     }
 
+    fn clear_banner_buttons(&self) {
+        if let Some(root) = self.banner_buttons.root()
+            && let Some(focus) = gtk::prelude::RootExt::focus(&root)
+            && (&focus == self.banner_buttons.upcast_ref::<gtk::Widget>()
+                || focus.is_ancestor(&self.banner_buttons))
+        {
+            gtk::prelude::RootExt::set_focus(&root, None::<&gtk::Widget>);
+        }
+        while let Some(ch) = self.banner_buttons.first_child() {
+            self.banner_buttons.remove(&ch);
+        }
+    }
+
     fn update_banner(self: &Rc<Self>) {
         let Some(chat) = self.chat.borrow().clone() else {
-            if !self.last_banner_key.borrow().is_empty() {
-                self.last_banner_key.borrow_mut().clear();
-                while let Some(ch) = self.banner_buttons.first_child() {
-                    self.banner_buttons.remove(&ch);
-                }
+            if self.last_banner_key.borrow().as_deref() != Some("") {
+                *self.last_banner_key.borrow_mut() = Some(String::new());
+                self.clear_banner_buttons();
             }
             self.banner.set_reveal_child(false);
             return;
@@ -2497,6 +3253,31 @@ impl ConvInner {
                 .eq_ignore_ascii_case(&ward_storage::util::bare_jid(&a.row.jid))
         });
 
+        let is_matrix = acc
+            .as_ref()
+            .is_some_and(|a| a.row.protocol == Protocol::Matrix);
+        let active_rtc_call = is_matrix
+            && chat
+                .row
+                .options
+                .get("active_rtc_call")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let matrix_unverified = is_matrix
+            && acc.as_ref().is_some_and(|a| {
+                a.option_bool("matrix_unverified_session")
+                    || (!a.option_bool("matrix_recovery_unlocked")
+                        && self.ctx.core.e2e.is_matrix_encrypted_room(&chat))
+            });
+        let matrix_enc_lock_banner = is_matrix
+            && self.ctx.core.e2e.is_matrix_encrypted_room(&chat)
+            && !chat
+                .row
+                .options
+                .get("matrix_enc_lock_acknowledged")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
         let new_key = if chat.row.is_request && !is_saved_messages {
             format!("req:{}:{}", chat.row.id, chat.row.name)
         } else if let Some(ref a) = acc
@@ -2505,20 +3286,24 @@ impl ConvInner {
             format!("acc:{}:{:?}:{}", a.row.id, a.state, a.error)
         } else if chat.is_group() && !chat.joined {
             format!("notjoined:{}:{}", chat.row.id, chat.join_error)
+        } else if active_rtc_call {
+            format!("mxrtc:{}", chat.row.id)
         } else if chat.encryption_state == "blocked" {
             format!("blocked:{}:{}", chat.row.id, chat.encryption_reason)
+        } else if matrix_unverified {
+            format!("mxunverified:{}:{}", chat.row.id, acc.as_ref().map(|a| a.row.id).unwrap_or(0))
+        } else if matrix_enc_lock_banner {
+            format!("mxenclock:{}", chat.row.id)
         } else if chat.new_devices > 0 {
             format!("newdev:{}:{}", chat.row.id, chat.new_devices)
         } else {
             String::new()
         };
-        if *self.last_banner_key.borrow() == new_key {
+        if self.last_banner_key.borrow().as_deref() == Some(new_key.as_str()) {
             return;
         }
-        *self.last_banner_key.borrow_mut() = new_key;
-        while let Some(ch) = self.banner_buttons.first_child() {
-            self.banner_buttons.remove(&ch);
-        }
+        *self.last_banner_key.borrow_mut() = Some(new_key);
+        self.clear_banner_buttons();
 
         type BannerBtn<'a> = (&'a str, Rc<dyn Fn()>, &'a str);
         let show_banner = |icon: &str, text: &str, btns: Vec<BannerBtn<'_>>| {
@@ -2648,6 +3433,26 @@ impl ConvInner {
                     "suggested-action",
                 )],
             );
+        } else if active_rtc_call {
+            let ctx = Arc::clone(&self.ctx);
+            let cid = chat.row.id;
+            let ctx_v = Arc::clone(&self.ctx);
+            show_banner(
+                "audio-headphones-symbolic",
+                "Ongoing MatrixRTC call in this room.",
+                vec![
+                    (
+                        "Join audio",
+                        Rc::new(move || ctx.start_call(cid, false)),
+                        "suggested-action",
+                    ),
+                    (
+                        "Join video",
+                        Rc::new(move || ctx_v.start_call(cid, true)),
+                        "",
+                    ),
+                ],
+            );
         } else if chat.encryption_state == "blocked" {
             let iw = Rc::downgrade(self);
             let cid = chat.row.id;
@@ -2689,6 +3494,79 @@ impl ConvInner {
             }
             let _ = iw;
             show_banner("ward-shield-warning-symbolic", &chat.encryption_reason, btns);
+        } else if matrix_unverified {
+            let aid = acc.as_ref().map(|a| a.row.id).unwrap_or(chat.row.account_id);
+            let ctx_v = Arc::clone(&self.ctx);
+            let ctx_r = Arc::clone(&self.ctx);
+            show_banner(
+                "ward-shield-warning-symbolic",
+                "Unverified Matrix session — verify with another device or unlock with your recovery key.",
+                vec![
+                    (
+                        "Verify",
+                        Rc::new(move || {
+                            crate::matrix_verify::show_verify_dialog(&ctx_v, aid, None);
+                        }),
+                        "suggested-action",
+                    ),
+                    (
+                        "Recovery Key",
+                        Rc::new(move || {
+                            crate::matrix_recovery::show_recovery_dialog(&ctx_r, aid);
+                        }),
+                        "",
+                    ),
+                ],
+            );
+        } else if matrix_enc_lock_banner {
+            let ctx = Arc::clone(&self.ctx);
+            let aid = chat.row.account_id;
+            let jid = chat.row.jid.clone();
+            let ctx2 = Arc::clone(&self.ctx);
+            let cid = chat.row.id;
+            let iw = Rc::downgrade(self);
+            show_banner(
+                "channel-secure-symbolic",
+                "Matrix end-to-end encryption is enabled in this room and cannot be turned off once enabled.",
+                vec![
+                    (
+                        "Devices",
+                        Rc::new(move || ctx.open_trust(aid, &jid)),
+                        "",
+                    ),
+                    (
+                        "Got it",
+                        Rc::new(move || {
+                            let core = Arc::clone(&ctx2.core);
+                            let iw2 = iw.clone();
+                            ctx2.spawn_bg(
+                                async move {
+                                    let _ = core
+                                        .chats
+                                        .set_option(
+                                            cid,
+                                            "matrix_enc_lock_acknowledged",
+                                            serde_json::Value::Bool(true),
+                                        )
+                                        .await;
+                                },
+                                move |_| {
+                                    if let Some(i) = iw2.upgrade() {
+                                        if let Some(fresh) = i.ctx.core.chats.get(cid)
+                                            && i.chat.borrow().as_ref().is_some_and(|c| c.row.id == cid)
+                                        {
+                                            *i.chat.borrow_mut() = Some(fresh);
+                                        }
+                                        *i.last_banner_key.borrow_mut() = None;
+                                        i.update_banner();
+                                    }
+                                },
+                            );
+                        }),
+                        "",
+                    ),
+                ],
+            );
         } else if chat.new_devices > 0 {
             let name = if chat.row.name.is_empty() {
                 &chat.row.jid
@@ -2813,71 +3691,127 @@ impl ConvInner {
             );
         }
 
-        let mut default_chat = chat.clone();
-        default_chat.row.encryption = "default".to_string();
-        let effective = self.ctx.core.e2e.effective_protocol(&default_chat);
-        let eff_lbl = match effective {
-            "pq" => "Ward PQ",
-            "omemo2" => "OMEMO 2",
-            "omemo-legacy" => "OMEMO (legacy)",
-            "pgp" => "GPG/PGP",
-            _ => "Off",
-        };
-        let def_label = format!("Default (Auto — {eff_lbl})");
-        let mut choices: Vec<(&str, String)> = vec![("default", def_label)];
-        if self.ctx.core.pq.available() || chat.row.encryption == "pq" {
-            choices.push(("pq", "Ward PQ".to_string()));
-        }
-        if self.ctx.core.omemo.available() || chat.row.encryption == "omemo2" {
-            choices.push(("omemo2", "OMEMO 2".to_string()));
-        }
-        if (self.ctx.core.omemo.available() && self.ctx.core.omemo.legacy_enabled())
-            || matches!(chat.row.encryption.as_str(), "omemo" | "omemo-legacy")
-        {
-            choices.push(("omemo-legacy", "OMEMO (legacy)".to_string()));
-        }
-        if self.ctx.core.settings.get_bool("pgp.enabled") && !chat.is_group() {
-            choices.push(("pgp", "GPG/PGP".to_string()));
-        }
-        choices.push(("plain", "Off".to_string()));
+        let is_matrix = self
+            .ctx
+            .core
+            .accounts
+            .get(chat.row.account_id)
+            .is_some_and(|a| a.row.protocol == Protocol::Matrix);
 
-        let current = match chat.row.encryption.as_str() {
-            "" => "default",
-            "omemo" | "omemo-legacy" => "omemo-legacy",
-            "pqxdh" | "spqr" => "pq",
-            "off" => "plain",
-            other => other,
-        };
-
-        let mut group: Option<gtk::CheckButton> = None;
-        for (val, label) in choices {
-            let b = gtk::CheckButton::builder().label(&label).build();
-            if let Some(ref g) = group {
-                b.set_group(Some(g));
+        if is_matrix {
+            let mx_enc = self.ctx.core.e2e.is_matrix_encrypted_room(&chat);
+            if mx_enc {
+                bx.append(
+                    &gtk::Label::builder()
+                        .label("Matrix E2EE (Megolm) is permanently enabled in this room and cannot be disabled.")
+                        .xalign(0.0)
+                        .wrap(true)
+                        .css_classes(["dim-label"])
+                        .build(),
+                );
             } else {
-                group = Some(b.clone());
-            }
-            if current == val {
-                b.set_active(true);
-            }
-            let ctx = Arc::clone(&self.ctx);
-            let cid = chat.row.id;
-            let val_s = val.to_string();
-            let pop_w = self.enc_popover.downgrade();
-            b.connect_toggled(move |btn| {
-                if btn.is_active() {
-                    let core = Arc::clone(&ctx.core);
-                    let v = val_s.clone();
+                bx.append(
+                    &gtk::Label::builder()
+                        .label("This Matrix room is not encrypted. Enabling encryption is permanent and cannot be undone.")
+                        .xalign(0.0)
+                        .wrap(true)
+                        .css_classes(["dim-label"])
+                        .build(),
+                );
+                let enable_btn = gtk::Button::builder()
+                    .label("Enable Room Encryption (Permanent)")
+                    .css_classes(["suggested-action"])
+                    .build();
+                let ctx = Arc::clone(&self.ctx);
+                let aid = chat.row.account_id;
+                let room_id = chat.row.jid.clone();
+                let cid = chat.row.id;
+                let pop_w = self.enc_popover.downgrade();
+                enable_btn.connect_clicked(move |_| {
                     if let Some(p) = pop_w.upgrade() {
                         p.popdown();
                     }
+                    let core = Arc::clone(&ctx.core);
+                    let rid = room_id.clone();
                     ctx.spawn_bg_res(
-                        async move { core.chats.set_encryption(cid, &v).await },
+                        async move {
+                            if let Some(mx) = core.backends.get_matrix(aid) {
+                                mx.enable_room_encryption(&rid).await?;
+                            }
+                            core.chats.set_encryption(cid, "matrix_e2ee").await
+                        },
                         |_| {},
                     );
+                });
+                bx.append(&enable_btn);
+            }
+        } else {
+            let mut default_chat = chat.clone();
+            default_chat.row.encryption = "default".to_string();
+            let effective = self.ctx.core.e2e.effective_protocol(&default_chat);
+            let eff_lbl = match effective {
+                "pq" => "Ward PQ",
+                "omemo2" => "OMEMO 2",
+                "omemo-legacy" => "OMEMO (legacy)",
+                "pgp" => "GPG/PGP",
+                _ => "Off",
+            };
+            let def_label = format!("Default (Auto — {eff_lbl})");
+            let mut choices: Vec<(&str, String)> = vec![("default", def_label)];
+            if self.ctx.core.pq.available() || chat.row.encryption == "pq" {
+                choices.push(("pq", "Ward PQ".to_string()));
+            }
+            if self.ctx.core.omemo.available() || chat.row.encryption == "omemo2" {
+                choices.push(("omemo2", "OMEMO 2".to_string()));
+            }
+            if (self.ctx.core.omemo.available() && self.ctx.core.omemo.legacy_enabled())
+                || matches!(chat.row.encryption.as_str(), "omemo" | "omemo-legacy")
+            {
+                choices.push(("omemo-legacy", "OMEMO (legacy)".to_string()));
+            }
+            if self.ctx.core.settings.get_bool("pgp.enabled") && !chat.is_group() {
+                choices.push(("pgp", "GPG/PGP".to_string()));
+            }
+            choices.push(("plain", "Off".to_string()));
+
+            let current = match chat.row.encryption.as_str() {
+                "" => "default",
+                "omemo" | "omemo-legacy" => "omemo-legacy",
+                "pqxdh" | "spqr" => "pq",
+                "off" => "plain",
+                other => other,
+            };
+
+            let mut group: Option<gtk::CheckButton> = None;
+            for (val, label) in choices {
+                let b = gtk::CheckButton::builder().label(&label).build();
+                if let Some(ref g) = group {
+                    b.set_group(Some(g));
+                } else {
+                    group = Some(b.clone());
                 }
-            });
-            bx.append(&b);
+                if current == val {
+                    b.set_active(true);
+                }
+                let ctx = Arc::clone(&self.ctx);
+                let cid = chat.row.id;
+                let val_s = val.to_string();
+                let pop_w = self.enc_popover.downgrade();
+                b.connect_toggled(move |btn| {
+                    if btn.is_active() {
+                        let core = Arc::clone(&ctx.core);
+                        let v = val_s.clone();
+                        if let Some(p) = pop_w.upgrade() {
+                            p.popdown();
+                        }
+                        ctx.spawn_bg_res(
+                            async move { core.chats.set_encryption(cid, &v).await },
+                            |_| {},
+                        );
+                    }
+                });
+                bx.append(&b);
+            }
         }
 
         let dev = gtk::Button::builder()
@@ -2959,67 +3893,6 @@ impl ConvInner {
             self.scheduled_box.append(&btn);
         }
         self.scheduled_box.set_visible(true);
-    }
-
-    fn refresh_members(&self) {
-        while let Some(ch) = self.members_list.first_child() {
-            self.members_list.remove(&ch);
-        }
-        let Some(ref chat) = *self.chat.borrow() else {
-            return;
-        };
-        if !chat.is_group() {
-            return;
-        }
-        let occupants: Vec<MucOccupant> = self
-            .ctx
-            .core
-            .muc
-            .list_occupants(chat.row.account_id, &chat.row.jid);
-        let mut last_role = String::new();
-        for occ in occupants {
-            if occ.role != last_role {
-                last_role = occ.role.clone();
-                let hdr_title = match occ.role.as_str() {
-                    "moderator" => "Moderators",
-                    "participant" => "Members",
-                    "visitor" => "Visitors",
-                    _ => "Occupants",
-                };
-                self.members_list.append(
-                    &gtk::Label::builder()
-                        .label(hdr_title)
-                        .xalign(0.0)
-                        .css_classes(["role-header"])
-                        .build(),
-                );
-            }
-            let row = gtk::Box::builder()
-                .spacing(8)
-                .margin_start(8)
-                .margin_end(8)
-                .margin_top(4)
-                .margin_bottom(4)
-                .build();
-            let av = widgets::Avatar::new(28, &occ.nick, &occ.avatar, Some(&occ.show));
-            row.append(av.widget());
-            let name = gtk::Label::builder()
-                .label(&occ.nick)
-                .xalign(0.0)
-                .hexpand(true)
-                .ellipsize(pango::EllipsizeMode::End)
-                .build();
-            row.append(&name);
-            if !occ.hats.is_empty() {
-                row.append(
-                    &gtk::Label::builder()
-                        .label(&occ.hats)
-                        .css_classes(["hat"])
-                        .build(),
-                );
-            }
-            self.members_list.append(&row);
-        }
     }
 
     // ------------------------------------------------------------------ hover bar
@@ -3209,15 +4082,85 @@ impl ConvInner {
     }
 
     fn run_search_now(self: &Rc<Self>) {
-        let Some(chat_id) = self.chat.borrow().as_ref().map(|c| c.row.id) else {
+        let Some(chat) = self.chat.borrow().clone() else {
             return;
         };
+        let chat_id = chat.row.id;
         let query = self.search_entry.text().trim().to_string();
         if query.is_empty() {
             return;
         }
         let seq = self.search_seq.get().wrapping_add(1);
         self.search_seq.set(seq);
+
+        if self.server_search_btn.is_active()
+            && let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id)
+        {
+            let room_id = chat.row.jid.clone();
+            let account_id = chat.row.account_id;
+            let iw = Rc::downgrade(self);
+            let core_c = Arc::clone(&self.ctx.core);
+            self.ctx.spawn_bg(
+                async move {
+                    let req = ward_matrix::rooms::SearchRoomEventsRequest {
+                        search_term: query,
+                        keys: Vec::new(),
+                        filter: Some(serde_json::json!({
+                            "rooms": [room_id],
+                            "limit": 30,
+                        })),
+                        order_by: Some("recent".to_string()),
+                        next_batch: None,
+                    };
+                    let val = mx.search_room_events(&req).await.ok();
+                    let mut hits = Vec::new();
+                    if let Some(v) = val
+                        && let Some(arr) = v["search_categories"]["room_events"]["results"].as_array()
+                    {
+                        for item in arr {
+                            let ev = &item["result"];
+                            let body = ev["content"]["body"].as_str().unwrap_or_default().to_string();
+                            let sender = ev["sender"].as_str().unwrap_or_default().to_string();
+                            let ts = ev["origin_server_ts"].as_i64().unwrap_or(0);
+                            let eid = ev["event_id"].as_str().unwrap_or_default().to_string();
+                            let local_id = core_c
+                                .db
+                                .run(move |db| db.find_message_by_ref(chat_id, &eid, None, None))
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|m| m.id)
+                                .unwrap_or(0);
+                            hits.push(SearchHit {
+                                message_id: local_id,
+                                chat_id,
+                                sender,
+                                direction: 0,
+                                timestamp: ts,
+                                body: body.clone(),
+                                is_markdown: false,
+                                snippet: body,
+                                chat_name: String::new(),
+                                chat_jid: String::new(),
+                                chat_type: String::new(),
+                                account_id,
+                            });
+                        }
+                    }
+                    hits
+                },
+                move |hits| {
+                    if let Some(i) = iw.upgrade()
+                        && i.search_seq.get() == seq
+                        && i.search_bar.is_search_mode()
+                    {
+                        i.apply_search_results(hits);
+                    }
+                },
+            );
+            return;
+        }
+
         let ctx = Arc::clone(&self.ctx);
         let core = Arc::clone(&ctx.core);
         let iw = Rc::downgrade(self);
@@ -3279,30 +4222,99 @@ impl ConvInner {
 
     // ------------------------------------------------------------------ chat & message actions
 
-    fn resync_history(&self) {
+    fn resync_history(self: &Rc<Self>) {
         let Some(chat) = self.chat.borrow().clone() else {
             return;
         };
-        let Some(sess) = self.ctx.core.sessions.get(chat.row.account_id) else {
+        tracing::info!(
+            chat_id = chat.row.id,
+            account_id = chat.row.account_id,
+            jid = %chat.row.jid,
+            "resync_history clicked"
+        );
+        let Some(backend) = self.ctx.core.backends.get(chat.row.account_id) else {
             self.ctx.toast("Not connected");
             return;
         };
-        if !sess.online() {
+        if !backend.online() {
             self.ctx.toast("Not connected");
             return;
         }
-        let archive = chat.is_group().then_some(chat.row.jid.as_str());
-        if !self.ctx.core.history.supported(&sess, archive) {
-            self.ctx.toast("This server has no message archive");
-            return;
+        match backend {
+            AccountBackend::Xmpp(sess) => {
+                let archive = chat.is_group().then_some(chat.row.jid.as_str());
+                if !self.ctx.core.history.supported(&sess, archive) {
+                    self.ctx.toast("This server has no message archive");
+                    return;
+                }
+                let ctx = Arc::clone(&self.ctx);
+                let core = Arc::clone(&ctx.core);
+                let c2 = Arc::clone(&ctx);
+                let cid = chat.row.id;
+                let iw = Rc::downgrade(self);
+                ctx.spawn_bg_res(
+                    async move { core.history.resync_chat(&sess, &chat).await },
+                    move |pages| {
+                        tracing::info!(pages, "resync_history (XMPP) finished");
+                        if let Some(inner) = iw.upgrade()
+                            && inner.chat.borrow().as_ref().is_some_and(|c| c.row.id == cid)
+                        {
+                            inner.open_chat(cid, None);
+                        }
+                        c2.toast(&format!("XMPP history re-synced ({pages} page(s))"));
+                    },
+                );
+            }
+            AccountBackend::Matrix(mx) => {
+                let ctx = Arc::clone(&self.ctx);
+                let core = Arc::clone(&ctx.core);
+                let aid = chat.row.account_id;
+                let cid = chat.row.id;
+                let room_id = chat.row.jid.clone();
+                let c2 = Arc::clone(&ctx);
+                let iw = Rc::downgrade(self);
+                core.chats.reset_remote_exhausted(cid);
+                ctx.spawn_bg(
+                    async move {
+                        let room_res = mx.resync_room(&room_id, 100).await;
+                        let mut rep = core.resync_history(Some(aid)).await;
+                        match room_res {
+                            Ok((room_msgs, room_keys)) => {
+                                rep.matrix_messages += room_msgs;
+                                rep.restored_keys += room_keys;
+                            }
+                            Err(e) => rep.errors.push(format!("Room sync: {e}")),
+                        }
+                        rep
+                    },
+                    move |rep| {
+                        tracing::info!(
+                            account_id = aid,
+                            matrix_messages = rep.matrix_messages,
+                            restored_keys = rep.restored_keys,
+                            errors = ?rep.errors,
+                            "resync_history (Matrix) finished"
+                        );
+                        if let Some(inner) = iw.upgrade()
+                            && inner.chat.borrow().as_ref().is_some_and(|c| c.row.id == cid)
+                        {
+                            inner.open_chat(cid, None);
+                        }
+                        if !rep.errors.is_empty() {
+                            c2.toast(&format!(
+                                "Matrix sync finished with errors: {}",
+                                rep.errors.join("; ")
+                            ));
+                        } else {
+                            c2.toast(&format!(
+                                "Matrix history synced ({} messages, {} keys)",
+                                rep.matrix_messages, rep.restored_keys
+                            ));
+                        }
+                    },
+                );
+            }
         }
-        let ctx = Arc::clone(&self.ctx);
-        let core = Arc::clone(&ctx.core);
-        let c2 = Arc::clone(&ctx);
-        ctx.spawn_bg_res(
-            async move { core.history.resync_chat(&sess, &chat).await },
-            move |_| c2.toast("History re-synced"),
-        );
     }
 
     fn mute_chat(&self, chat_id: i64, seconds: i64) {
@@ -3398,33 +4410,124 @@ impl ConvInner {
             ],
             None::<&gtk::Widget>,
             move |resp| {
-                if resp == "leave"
-                    && let Some(sess) = ctx.core.sessions.get(ch.row.account_id)
-                {
+                if resp == "leave" {
                     let room = ch.row.jid.clone();
                     let core = Arc::clone(&ctx.core);
-                    ctx.spawn_bg_res(
-                        async move { core.muc.leave(&sess, &room, true).await },
-                        move |_| {
-                            if let Some(i) = iw.upgrade() {
-                                i.clear_view();
-                            }
-                        },
-                    );
+                    if core
+                        .accounts
+                        .get(ch.row.account_id)
+                        .is_some_and(|a| a.row.protocol == Protocol::Matrix)
+                    {
+                        if let Some(mx) = core.backends.get_matrix(ch.row.account_id).filter(|m| m.online()) {
+                            ctx.spawn_bg_res(
+                                async move { mx.leave_room(&room).await },
+                                move |_| {
+                                    if let Some(i) = iw.upgrade() {
+                                        i.clear_view();
+                                    }
+                                },
+                            );
+                        } else {
+                            ctx.toast("Not connected");
+                        }
+                    } else if let Some(sess) = ctx.core.sessions.get(ch.row.account_id) {
+                        ctx.spawn_bg_res(
+                            async move { core.muc.leave(&sess, &room, true).await },
+                            move |_| {
+                                if let Some(i) = iw.upgrade() {
+                                    i.clear_view();
+                                }
+                            },
+                        );
+                    }
                 }
             },
         );
     }
 
-    fn rejoin_group(&self, chat: &ChatRuntime) {
+    fn rejoin_group(self: &Rc<Self>, chat: &ChatRuntime) {
+        tracing::info!(
+            chat_id = chat.row.id,
+            account_id = chat.row.account_id,
+            jid = %chat.row.jid,
+            "rejoin_group clicked"
+        );
+        if self
+            .ctx
+            .core
+            .accounts
+            .get(chat.row.account_id)
+            .is_some_and(|a| a.row.protocol == Protocol::Matrix)
+        {
+            if let Some(mx) = self
+                .ctx
+                .core
+                .backends
+                .get_matrix(chat.row.account_id)
+                .filter(|m| m.online())
+            {
+                let room = chat.row.jid.clone();
+                let via = via_from_room(&room);
+                let chat_id = chat.row.id;
+                let ctx = Arc::clone(&self.ctx);
+                let iw = Rc::downgrade(self);
+                self.ctx.spawn_bg(
+                    async move { mx.join_room_with_via(&room, &via).await },
+                    move |res| match res {
+                        Ok((joined_id, _)) => {
+                            tracing::info!(chat_id, room_id = %joined_id, "rejoin_group succeeded");
+                            ctx.toast("Joined room");
+                            if let Some(i) = iw.upgrade() {
+                                if let Some(fresh) = i.ctx.core.chats.get(chat_id)
+                                    && i.chat.borrow().as_ref().is_some_and(|c| c.row.id == chat_id)
+                                {
+                                    *i.chat.borrow_mut() = Some(fresh);
+                                }
+                                *i.last_banner_key.borrow_mut() = None;
+                                i.update_header();
+                                i.update_banner();
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(chat_id, error = %e, "rejoin_group failed");
+                            ctx.toast(&e.to_string());
+                        }
+                    },
+                );
+            } else {
+                self.ctx.toast("Not connected");
+            }
+            return;
+        }
         if let Some(sess) = self.ctx.core.sessions.get(chat.row.account_id) {
             let room = chat.row.jid.clone();
             let nick = chat.our_nick.clone();
+            let chat_id = chat.row.id;
             let ctx = Arc::clone(&self.ctx);
             let core = Arc::clone(&ctx.core);
-            ctx.spawn_bg_res(
+            let iw = Rc::downgrade(self);
+            self.ctx.spawn_bg(
                 async move { core.muc.join(&sess, &room, &nick, "", true).await },
-                |_| {},
+                move |res| match res {
+                    Ok(_) => {
+                        tracing::info!(chat_id, "rejoin_group (XMPP) succeeded");
+                        ctx.toast("Joined room");
+                        if let Some(i) = iw.upgrade() {
+                            if let Some(fresh) = i.ctx.core.chats.get(chat_id)
+                                && i.chat.borrow().as_ref().is_some_and(|c| c.row.id == chat_id)
+                            {
+                                *i.chat.borrow_mut() = Some(fresh);
+                            }
+                            *i.last_banner_key.borrow_mut() = None;
+                            i.update_header();
+                            i.update_banner();
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(chat_id, error = %e, "rejoin_group (XMPP) failed");
+                        ctx.toast(&e.to_string());
+                    }
+                },
             );
         } else {
             self.ctx.toast("Not connected");
@@ -3623,8 +4726,8 @@ impl ConvInner {
                 &dest.row.name
             };
             let row = adw::ActionRow::builder()
-                .title(name)
-                .subtitle(&dest.row.jid)
+                .title(widgets::escape(name))
+                .subtitle(widgets::escape(&dest.row.jid))
                 .activatable(true)
                 .build();
             let ctx = Arc::clone(&self.ctx);
@@ -3824,13 +4927,36 @@ impl RowHost for ConvInner {
             return String::new();
         };
         if m.row.direction == 1 {
-            return self
-                .ctx
-                .core
-                .accounts
-                .get(chat.row.account_id)
-                .map(|a| a.avatar)
-                .unwrap_or_default();
+            if let Some(acc) = self.ctx.core.accounts.get(chat.row.account_id) {
+                if !acc.avatar.is_empty() {
+                    return acc.avatar;
+                }
+                if acc.row.protocol == Protocol::Matrix
+                    && let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id)
+                {
+                    return mx.member_avatar_for_ui(chat.row.id, &chat.row.jid, &acc.row.jid);
+                }
+            }
+            return String::new();
+        }
+        if let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id) {
+            if !chat.is_group() && !chat.avatar.is_empty() {
+                return chat.avatar.clone();
+            }
+            let sender_uid = if !m.row.sender_jid.is_empty() {
+                m.row.sender_jid.as_str()
+            } else if m.row.sender.starts_with('@') {
+                m.row.sender.as_str()
+            } else {
+                ""
+            };
+            if !sender_uid.is_empty() {
+                let av = mx.member_avatar_for_ui(chat.row.id, &chat.row.jid, sender_uid);
+                if !av.is_empty() {
+                    return av;
+                }
+            }
+            return chat.avatar.clone();
         }
         if chat.is_group() {
             if let Some(occ) = self
@@ -3938,6 +5064,16 @@ impl RowHost for ConvInner {
         let sec = gio::Menu::new();
         if m.row.retracted == 0 {
             sec.append(Some("Reply"), Some("msg.reply"));
+            if let Some(ref ch) = *self.chat.borrow()
+                && self
+                    .ctx
+                    .core
+                    .accounts
+                    .get(ch.row.account_id)
+                    .is_some_and(|a| a.row.protocol == Protocol::Matrix)
+            {
+                sec.append(Some("Reply in thread"), Some("msg.reply-thread"));
+            }
             if !m.row.body.is_empty() {
                 if !sel.is_empty() {
                     sec.append(Some("Copy selection"), Some("msg.copy"));
@@ -3991,6 +5127,19 @@ impl RowHost for ConvInner {
         menu.append_section(None, &sec2);
 
         let sec3 = gio::Menu::new();
+        let is_matrix = self
+            .ctx
+            .core
+            .accounts
+            .get(chat.row.account_id)
+            .is_some_and(|a| a.row.protocol == Protocol::Matrix);
+        if is_matrix && m.row.stanza_id.is_some() {
+            sec3.append(Some("Pin / Unpin message"), Some("msg.toggle-pin"));
+            sec3.append(Some("View event source…"), Some("msg.view-source"));
+            if m.row.direction == 0 {
+                sec3.append(Some("Report message…"), Some("msg.report"));
+            }
+        }
         sec3.append(Some("Select"), Some("msg.select"));
         sec3.append(Some("Message details"), Some("msg.details"));
         menu.append_section(None, &sec3);
@@ -4024,7 +5173,12 @@ impl RowHost for ConvInner {
     }
 
     fn on_link(&self, uri: &str, text: &str) -> bool {
-        if uri.to_ascii_lowercase().starts_with("xmpp:") {
+        let low = uri.to_ascii_lowercase();
+        if low.starts_with("xmpp:")
+            || low.starts_with("matrix:")
+            || low.starts_with("https://matrix.to/#/")
+            || low.starts_with("http://matrix.to/#/")
+        {
             self.ctx.open_uri(uri);
             return true;
         }
@@ -4121,9 +5275,49 @@ impl RowHost for ConvInner {
             if let Some(i) = self.self_weak.borrow().upgrade() {
                 i.highlight_msg(target_id);
             }
-        } else {
-            self.ctx.toast("The original message is not available");
+            return;
         }
+        let Some(chat) = self.chat.borrow().clone() else {
+            self.ctx.toast("The original message is not available");
+            return;
+        };
+        let cid = chat.row.id;
+        let seq = self.open_seq.get();
+        let ctx = Arc::clone(&self.ctx);
+        let core = Arc::clone(&ctx.core);
+        let iw = self.self_weak.borrow().clone();
+        let reply_s = reply_ref.to_string();
+        ctx.spawn_bg(
+            async move { core.chats.load_page(cid, 300).await },
+            move |res| {
+                let Some(i) = iw.upgrade() else {
+                    return;
+                };
+                if i.open_seq.get() != seq {
+                    return;
+                }
+                let Ok(msgs) = res else {
+                    i.ctx.toast("The original message is not available");
+                    return;
+                };
+                let idx = msgs.iter().position(|m| {
+                    (msg_id > 0 && m.row.id == msg_id)
+                        || (!reply_s.is_empty()
+                            && (m.row.stanza_id.as_deref() == Some(reply_s.as_str())
+                                || m.row.origin_id.as_deref() == Some(reply_s.as_str())
+                                || m.row.msg_id.as_deref() == Some(reply_s.as_str())))
+                });
+                let Some(cidx) = idx else {
+                    i.ctx.toast("The original message is not available");
+                    return;
+                };
+                let target_id = msgs[cidx].row.id;
+                *i.all_messages.borrow_mut() = msgs;
+                i.reset_view_window(false, Some(cidx));
+                i.update_empty();
+                i.highlight_msg(target_id);
+            },
+        );
     }
 
     fn on_show_edit_history(&self, m: &MessageView) {
@@ -4133,8 +5327,38 @@ impl RowHost for ConvInner {
         let current_body = m.row.body.clone();
         let root_w = self.root.downgrade();
         let core = Arc::clone(&ctx.core);
+        let matrix_info = self.chat.borrow().as_ref().and_then(|ch| {
+            let sid = m.row.stanza_id.clone()?;
+            ctx.core
+                .backends
+                .get_matrix(ch.row.account_id)
+                .map(|mx| (mx, ch.row.jid.clone(), sid))
+        });
         ctx.spawn_bg(
-            async move { core.db.run(move |db| db.list_message_edits(mid)).await },
+            async move {
+                let mut edits = core.db.run(move |db| db.list_message_edits(mid)).await?;
+                if let Some((mx, rid, eid)) = matrix_info
+                    && let Ok(rels) = mx.get_edit_history(&rid, &eid, None, 30).await
+                {
+                    for ev in rels.chunk {
+                        let b = ev.content["m.new_content"]["body"]
+                            .as_str()
+                            .or_else(|| ev.content["body"].as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        if !b.is_empty() && !edits.iter().any(|x| x.body == b) {
+                            edits.push(ward_storage::MessageEditRow {
+                                id: 0,
+                                message_id: mid,
+                                body: b,
+                                timestamp: ev.origin_server_ts.unwrap_or(0) as i64,
+                            });
+                        }
+                    }
+                    edits.sort_by_key(|e| e.timestamp);
+                }
+                Ok::<_, ward_core::CoreError>(edits)
+            },
             move |res| {
                 let Ok(edits) = res else {
                     return;
@@ -4331,5 +5555,420 @@ impl RowHost for ConvInner {
 
     fn is_sticking(&self) -> bool {
         self.stick.get()
+    }
+
+    fn on_open_thread(&self, thread_root_id: &str) {
+        self.split.set_show_sidebar(true);
+        self.inspector.open_thread(thread_root_id);
+    }
+
+    fn on_vote_poll(&self, m: &MessageView, answer_id: &str) {
+        let Some(chat) = self.chat.borrow().clone() else {
+            return;
+        };
+        let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id) else {
+            return;
+        };
+        let Some(poll_ev_id) = m
+            .row
+            .stanza_id
+            .clone()
+            .or_else(|| m.row.msg_id.clone())
+        else {
+            return;
+        };
+        let aid = answer_id.to_string();
+        let ctx = Arc::clone(&self.ctx);
+        self.ctx.spawn_bg(
+            async move {
+                mx.send_poll_response(&chat, &poll_ev_id, &[aid], false)
+                    .await
+                    .map_err(|e| format!("Poll vote failed: {e}"))
+            },
+            move |res| {
+                if let Err(msg) = res {
+                    ctx.toast(&msg);
+                }
+            },
+        );
+    }
+
+    fn on_close_poll(&self, m: &MessageView) {
+        let Some(chat) = self.chat.borrow().clone() else {
+            return;
+        };
+        let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id) else {
+            return;
+        };
+        let Some(poll_ev_id) = m
+            .row
+            .stanza_id
+            .clone()
+            .or_else(|| m.row.msg_id.clone())
+        else {
+            return;
+        };
+        let ctx = Arc::clone(&self.ctx);
+        self.ctx.spawn_bg(
+            async move {
+                mx.send_poll_end(&chat, &poll_ev_id, "Poll closed", false)
+                    .await
+                    .map_err(|e| format!("Close poll failed: {e}"))
+            },
+            move |res| {
+                if let Err(msg) = res {
+                    ctx.toast(&msg);
+                }
+            },
+        );
+    }
+
+    fn read_receipts_for(&self, event_id: &str) -> Vec<ward_storage::MatrixReadReceiptRow> {
+        self.read_receipts
+            .borrow()
+            .get(event_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+impl ConvInner {
+    fn refresh_pinned_bar(self: &Rc<Self>) {
+        let Some(chat) = self.chat.borrow().clone() else {
+            self.pinned_bar.set_reveal_child(false);
+            return;
+        };
+        let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id) else {
+            self.pinned_bar.set_reveal_child(false);
+            return;
+        };
+        let room_id = chat.row.jid.clone();
+        let cid = chat.row.id;
+        let iw = Rc::downgrade(self);
+        self.ctx.spawn_bg(
+            async move {
+                let ids = mx.get_pinned_events(&room_id).await.unwrap_or_default();
+                (room_id, ids)
+            },
+            move |(room_id, ids)| {
+                let Some(i) = iw.upgrade() else {
+                    return;
+                };
+                if i.chat.borrow().as_ref().map(|c| c.row.jid.as_str()) != Some(room_id.as_str()) {
+                    return;
+                }
+                if let Some(latest_id) = ids.last().cloned() {
+                    let snippet = i
+                        .ctx
+                        .core
+                        .db
+                        .with_db(|db| db.find_message_by_ref(cid, &latest_id, None, None))
+                        .ok()
+                        .flatten()
+                        .map(|m| {
+                            let b = if m.body.is_empty() {
+                                "[Attachment]"
+                            } else {
+                                m.body.as_str()
+                            };
+                            format!("Pinned ({}): {}: {}", ids.len(), m.sender, b)
+                        })
+                        .unwrap_or_else(|| format!("Pinned ({} messages)", ids.len()));
+                    i.pinned_label.set_text(&snippet);
+                    *i.pinned_jump_id.borrow_mut() = Some(latest_id);
+                    i.pinned_bar.set_reveal_child(true);
+                } else {
+                    *i.pinned_jump_id.borrow_mut() = None;
+                    i.pinned_bar.set_reveal_child(false);
+                }
+            },
+        );
+    }
+
+    fn refresh_tombstone_banner(self: &Rc<Self>) {
+        let Some(chat) = self.chat.borrow().clone() else {
+            self.tombstone_banner.set_reveal_child(false);
+            return;
+        };
+        let is_matrix = self
+            .ctx
+            .core
+            .accounts
+            .get(chat.row.account_id)
+            .is_some_and(|a| a.row.protocol == Protocol::Matrix);
+        if !is_matrix {
+            self.tombstone_banner.set_reveal_child(false);
+            return;
+        }
+        let aid = chat.row.account_id;
+        let rid = chat.row.jid.clone();
+        let tomb = self
+            .ctx
+            .core
+            .db
+            .with_db(|db| db.get_matrix_room(aid, &rid))
+            .ok()
+            .flatten()
+            .map(|r| r.tombstone_room_id)
+            .unwrap_or_default();
+        if !tomb.is_empty() {
+            *self.tombstone_room_id.borrow_mut() = Some(tomb);
+            self.tombstone_banner.set_reveal_child(true);
+            if let Some(ref comp) = *self.composer.borrow() {
+                comp.set_disabled(true, Some("This room has been upgraded. Use the new room."));
+            }
+        } else {
+            *self.tombstone_room_id.borrow_mut() = None;
+            self.tombstone_banner.set_reveal_child(false);
+            if let Some(ref comp) = *self.composer.borrow() {
+                comp.set_disabled(false, None);
+            }
+        }
+    }
+
+    fn go_to_upgraded_room(self: &Rc<Self>) {
+        let Some(chat) = self.chat.borrow().clone() else {
+            return;
+        };
+        let Some(new_rid) = self.tombstone_room_id.borrow().clone() else {
+            return;
+        };
+        let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id) else {
+            return;
+        };
+        let aid = chat.row.account_id;
+        let ctx = Arc::clone(&self.ctx);
+        self.ctx.spawn_bg(
+            async move { mx.join_room(&new_rid).await.unwrap_or(new_rid) },
+            move |target_rid| {
+                if let Some(c) = ctx.core.chats.find_matrix_room(aid, &target_rid) {
+                    ctx.open_chat(c.row.id, None);
+                } else {
+                    ctx.toast(&format!("Joined upgraded room {target_rid}"));
+                }
+            },
+        );
+    }
+
+    fn refresh_read_receipts(self: &Rc<Self>) {
+        let Some(chat) = self.chat.borrow().clone() else {
+            return;
+        };
+        let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id) else {
+            return;
+        };
+        let cid = chat.row.id;
+        let iw = Rc::downgrade(self);
+        self.ctx.spawn_bg(
+            async move { mx.get_read_receipts(cid).await.ok() },
+            move |res| {
+                let Some(list) = res else {
+                    return;
+                };
+                let Some(i) = iw.upgrade() else {
+                    return;
+                };
+                if i.chat.borrow().as_ref().map(|c| c.row.id) != Some(cid) {
+                    return;
+                }
+                let mut map: HashMap<String, Vec<ward_storage::MatrixReadReceiptRow>> =
+                    HashMap::new();
+                for r in list {
+                    map.entry(r.event_id.clone()).or_default().push(r);
+                }
+                *i.read_receipts.borrow_mut() = map;
+            },
+        );
+    }
+
+    fn jump_to_timestamp(self: &Rc<Self>, ts_ms: u64) {
+        let Some(chat) = self.chat.borrow().clone() else {
+            return;
+        };
+        let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id) else {
+            return;
+        };
+        let room_id = chat.row.jid.clone();
+        let iw = Rc::downgrade(self);
+        let ctx = Arc::clone(&self.ctx);
+        self.ctx.spawn_bg(
+            async move {
+                let resp = mx
+                    .timestamp_to_event(&room_id, ts_ms, "f")
+                    .await
+                    .map_err(|e| format!("Jump to date failed: {e}"))?;
+                let _ = mx
+                    .get_event_context(&room_id, &resp.event_id, Some(20), None)
+                    .await;
+                let _ = mx.fetch_room_event_into_chat(&room_id, &resp.event_id).await;
+                Ok::<String, String>(resp.event_id)
+            },
+            move |res| match res {
+                Ok(event_id) => {
+                    if let Some(i) = iw.upgrade() {
+                        i.on_jump_to(0, &event_id);
+                    }
+                }
+                Err(msg) => ctx.toast(&msg),
+            },
+        );
+    }
+
+    fn toggle_pin_message(self: &Rc<Self>, m: &MessageView) {
+        let Some(chat) = self.chat.borrow().clone() else {
+            return;
+        };
+        let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id) else {
+            return;
+        };
+        let Some(ev_id) = m.row.stanza_id.clone() else {
+            return;
+        };
+        let room_id = chat.row.jid.clone();
+        let iw = Rc::downgrade(self);
+        let ctx = Arc::clone(&self.ctx);
+        self.ctx.spawn_bg(
+            async move {
+                let pinned = mx.get_pinned_events(&room_id).await.unwrap_or_default();
+                let res = if pinned.iter().any(|id| id == &ev_id) {
+                    mx.unpin_event(&room_id, &ev_id).await
+                } else {
+                    mx.pin_event(&room_id, &ev_id).await
+                };
+                res.map(|_| ()).map_err(|e| format!("Pin failed: {e}"))
+            },
+            move |res| match res {
+                Ok(_) => {
+                    if let Some(i) = iw.upgrade() {
+                        i.refresh_pinned_bar();
+                        i.inspector.refresh();
+                    }
+                }
+                Err(msg) => ctx.toast(&msg),
+            },
+        );
+    }
+
+    fn show_event_source_dialog(self: &Rc<Self>, m: &MessageView) {
+        let Some(chat) = self.chat.borrow().clone() else {
+            return;
+        };
+        let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id) else {
+            return;
+        };
+        let Some(ev_id) = m.row.stanza_id.clone() else {
+            return;
+        };
+        let room_id = chat.row.jid.clone();
+        let root_w = self.root.downgrade();
+        let ctx = Arc::clone(&self.ctx);
+        self.ctx.spawn_bg(
+            async move {
+                let ev = mx
+                    .fetch_room_event(&room_id, &ev_id)
+                    .await
+                    .map_err(|e| format!("Fetch event failed: {e}"))?;
+                Ok::<String, String>(
+                    serde_json::to_string_pretty(&ev).unwrap_or_else(|_| "{}".into()),
+                )
+            },
+            move |res| {
+                let pretty = match res {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        ctx.toast(&msg);
+                        return;
+                    }
+                };
+                let Some(root) = root_w.upgrade() else {
+                    return;
+                };
+                let dlg = adw::Dialog::builder()
+                    .title("Event Source")
+                    .content_width(520)
+                    .content_height(460)
+                    .build();
+                let tv = adw::ToolbarView::new();
+                tv.add_top_bar(&adw::HeaderBar::new());
+                let tv_text = gtk::TextView::builder()
+                    .editable(false)
+                    .monospace(true)
+                    .wrap_mode(gtk::WrapMode::WordChar)
+                    .top_margin(12)
+                    .bottom_margin(12)
+                    .left_margin(12)
+                    .right_margin(12)
+                    .build();
+                tv_text.buffer().set_text(&pretty);
+                let sc = gtk::ScrolledWindow::builder()
+                    .vexpand(true)
+                    .child(&tv_text)
+                    .build();
+                tv.set_content(Some(&sc));
+                dlg.set_child(Some(&tv));
+                dlg.present(Some(&root));
+            },
+        );
+    }
+
+    fn show_report_message_dialog(self: &Rc<Self>, m: &MessageView) {
+        let Some(chat) = self.chat.borrow().clone() else {
+            return;
+        };
+        let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id) else {
+            return;
+        };
+        let Some(ev_id) = m.row.stanza_id.clone() else {
+            return;
+        };
+        let room_id = chat.row.jid.clone();
+        let win = self.root.root().and_downcast::<gtk::Window>();
+        let dlg = adw::AlertDialog::builder()
+            .heading("Report Message")
+            .body("Report this message to your homeserver administrators.")
+            .build();
+        dlg.add_response("cancel", "Cancel");
+        dlg.add_response("report", "Report");
+        dlg.set_response_appearance("report", adw::ResponseAppearance::Destructive);
+        dlg.set_default_response(Some("cancel"));
+
+        let reason_e = gtk::Entry::builder()
+            .placeholder_text("Reason (optional)")
+            .build();
+        dlg.set_extra_child(Some(&reason_e));
+
+        let ctx = Arc::clone(&self.ctx);
+        dlg.connect_response(None, move |_, resp| {
+            if resp != "report" {
+                return;
+            }
+            let reason = reason_e.text().trim().to_string();
+            let mx_c = Arc::clone(&mx);
+            let rid = room_id.clone();
+            let eid = ev_id.clone();
+            let ctx2 = Arc::clone(&ctx);
+            ctx.spawn_bg(
+                async move {
+                    if let Ok(client) = mx_c.require_client() {
+                        ward_matrix::rooms::report_event(
+                            &client.http,
+                            &rid,
+                            &eid,
+                            -50,
+                            &reason,
+                        )
+                        .await
+                        .map(|_| "Message reported".to_string())
+                        .map_err(|e| format!("Report failed: {e}"))
+                    } else {
+                        Err("Not connected".to_string())
+                    }
+                },
+                move |res| match res {
+                    Ok(msg) | Err(msg) => ctx2.toast(&msg),
+                },
+            );
+        });
+        dlg.present(win.as_ref());
     }
 }

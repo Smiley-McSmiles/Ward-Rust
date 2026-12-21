@@ -36,8 +36,8 @@ NAME=ward
 APPID=io.github.smiley_mcsmiles.Ward
 URL=https://github.com/smiley-mcsmiles/Ward-Rust
 MAINT="Ward contributors <ward@users.noreply.github.com>"
-DESC="XMPP client for GTK 4 and libadwaita, encrypted by default"
-LONGDESC="Ward is a native GTK 4 and libadwaita XMPP client written in Rust, with Ward PQ (PQXDH+SPQR), OMEMO 2, Legacy OMEMO, and OpenPGP encryption built in."
+DESC="XMPP and Matrix client for GTK 4 and libadwaita, encrypted by default"
+LONGDESC="Ward is a native GTK 4 and libadwaita XMPP and Matrix client written in Rust, with Ward PQ (PQXDH+SPQR), OMEMO 2, Legacy OMEMO, OpenPGP, and Matrix Olm/Megolm encryption built in."
 
 VERSION=$(awk '
     /^\[workspace\.package\]/ { in_sec=1; next }
@@ -134,6 +134,7 @@ build_tar() {
         --exclude=./.git \
         --exclude=./.flatpak-builder \
         --exclude=./target \
+        --exclude=./crates/ward-matrix-jni/target \
         --exclude=./dist \
         --exclude=./build \
         --exclude='./**/__pycache__' \
@@ -729,7 +730,7 @@ build_appimage_container() {
     rm -rf "$srcstage"
     mkdir -p "$DIST" "$srcstage" "$BUILD/appimage-rustup" "$BUILD/appimage-cargo" "$BUILD/appimage-target"
     tar -C "$ROOT" --exclude=./build --exclude=./dist --exclude=./.git --exclude=./.flatpak-builder \
-        --exclude=./target --exclude=./vendor -cf - . | tar -C "$srcstage" -xf -
+        --exclude=./target --exclude=./crates/ward-matrix-jni/target --exclude=./vendor -cf - . | tar -C "$srcstage" -xf -
     "$engine" run --rm -v "$srcstage:/src:Z" -v "$DIST:/out:Z" \
         -v "$BUILD/appimage-rustup:/rustup:Z" -v "$BUILD/appimage-cargo:/cargo:Z" \
         -v "$BUILD/appimage-target:/target:Z" "$image" bash -c "set -e
@@ -885,7 +886,7 @@ if [ "$container" -eq 1 ]; then
     log "building [${targets[*]}] in $image with $(basename "$engine")"
     "$engine" run --rm -v "$ROOT:/src:Z" -w /src "$image" bash -c \
         "dnf -y -q install rpm-build cargo rust gcc pkgconf-pkg-config gtk4-devel libadwaita-devel python3 tar gzip findutils sed >/dev/null && \
-         mkdir -p /tmp/build-src && tar -C /src --exclude=./.git --exclude=./target --exclude=./dist --exclude=./build -cf - . | tar -C /tmp/build-src -xf - && \
+         mkdir -p /tmp/build-src && tar -C /src --exclude=./.git --exclude=./target --exclude=./crates/ward-matrix-jni/target --exclude=./dist --exclude=./build -cf - . | tar -C /tmp/build-src -xf - && \
          cd /tmp/build-src && ./package.sh ${targets[*]} && \
          mkdir -p /src/dist && cp dist/*.rpm dist/*.tar.gz dist/*.deb /src/dist/ 2>/dev/null; true"
     summary

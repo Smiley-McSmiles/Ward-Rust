@@ -1,7 +1,61 @@
-//! Domain & database row structs matching the Ward SQLite schema (`0001_init.sql`..`0004_pq.sql`).
+//! Domain & database row structs matching the Ward SQLite schema (`0001_init.sql`..`0005_matrix.sql`).
+
+use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Supported messaging protocols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    #[default]
+    Xmpp,
+    Matrix,
+}
+
+impl Protocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Xmpp => "xmpp",
+            Self::Matrix => "matrix",
+        }
+    }
+
+    pub fn is_xmpp(&self) -> bool {
+        matches!(self, Self::Xmpp)
+    }
+
+    pub fn is_matrix(&self) -> bool {
+        matches!(self, Self::Matrix)
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "matrix" => Self::Matrix,
+            _ => Self::Xmpp,
+        }
+    }
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Protocol {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "xmpp" => Ok(Self::Xmpp),
+            "matrix" => Ok(Self::Matrix),
+            other => Err(format!("unknown protocol: {other}")),
+        }
+    }
+}
 
 /// Message delivery status values (matches `ward/core/models.py`).
 pub mod status {
@@ -23,6 +77,16 @@ pub struct AccountRow {
     pub position: i64,
     pub options: Value,
     pub created_at: i64,
+    #[serde(default)]
+    pub protocol: Protocol,
+    #[serde(default)]
+    pub homeserver_url: String,
+    #[serde(default)]
+    pub matrix_device_id: String,
+    #[serde(default)]
+    pub sync_token: String,
+    #[serde(default)]
+    pub sliding_sync_pos: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +155,8 @@ pub struct MessageRow {
     pub status: i32,
     pub error: String,
     pub extra: Value,
+    #[serde(default)]
+    pub thread_root_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +183,8 @@ pub struct NewMessage {
     pub status: i32,
     pub error: String,
     pub extra: Value,
+    #[serde(default)]
+    pub thread_root_id: String,
 }
 
 impl Default for NewMessage {
@@ -144,6 +212,7 @@ impl Default for NewMessage {
             status: status::PENDING,
             error: String::new(),
             extra: Value::Object(Default::default()),
+            thread_root_id: String::new(),
         }
     }
 }
@@ -346,4 +415,192 @@ pub struct SearchHit {
 pub struct ChatPreview {
     pub chat_id: i64,
     pub message: MessageRow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixRoomRow {
+    pub account_id: i64,
+    pub room_id: String,
+    pub canonical_alias: String,
+    pub room_version: String,
+    pub room_type: String,
+    pub is_direct: bool,
+    pub prev_batch: String,
+    pub encrypted: bool,
+    pub encryption_algo: String,
+    pub rotation_ms: i64,
+    pub rotation_msgs: i64,
+    pub join_rule: String,
+    pub history_visibility: String,
+    pub power_levels_json: String,
+    pub tombstone_room_id: String,
+    #[serde(default = "default_empty_json_array")]
+    pub pinned_event_ids_json: String,
+    #[serde(default)]
+    pub fully_read_event_id: String,
+    #[serde(default)]
+    pub marked_unread: bool,
+    #[serde(default = "default_guest_access")]
+    pub guest_access: String,
+    #[serde(default = "default_empty_json_object")]
+    pub server_acl_json: String,
+    #[serde(default = "default_empty_json_array")]
+    pub alt_aliases_json: String,
+    #[serde(default)]
+    pub predecessor_room_id: String,
+}
+
+fn default_empty_json_array() -> String {
+    "[]".to_string()
+}
+
+fn default_empty_json_object() -> String {
+    "{}".to_string()
+}
+
+fn default_guest_access() -> String {
+    "forbidden".to_string()
+}
+
+impl Default for MatrixRoomRow {
+    fn default() -> Self {
+        Self {
+            account_id: 0,
+            room_id: String::new(),
+            canonical_alias: String::new(),
+            room_version: String::new(),
+            room_type: String::new(),
+            is_direct: false,
+            prev_batch: String::new(),
+            encrypted: false,
+            encryption_algo: String::new(),
+            rotation_ms: 604_800_000,
+            rotation_msgs: 100,
+            join_rule: "invite".to_string(),
+            history_visibility: "shared".to_string(),
+            power_levels_json: "{}".to_string(),
+            tombstone_room_id: String::new(),
+            pinned_event_ids_json: "[]".to_string(),
+            fully_read_event_id: String::new(),
+            marked_unread: false,
+            guest_access: "forbidden".to_string(),
+            server_acl_json: "{}".to_string(),
+            alt_aliases_json: "[]".to_string(),
+            predecessor_room_id: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixReadReceiptRow {
+    pub chat_id: i64,
+    pub user_id: String,
+    pub thread_id: String,
+    pub event_id: String,
+    pub receipt_type: String,
+    pub timestamp: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixPollVoteRow {
+    pub chat_id: i64,
+    pub poll_event_id: String,
+    pub sender: String,
+    pub answers_json: String,
+    pub timestamp: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixUtdEventRow {
+    pub chat_id: i64,
+    pub event_id: String,
+    pub session_id: String,
+    pub sender_key: String,
+    pub raw_event_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixWidgetRow {
+    pub chat_id: i64,
+    pub state_key: String,
+    pub widget_id: String,
+    pub widget_type: String,
+    pub name: String,
+    pub url: String,
+    pub creator: String,
+    pub raw_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixSpaceChildRow {
+    pub account_id: i64,
+    pub space_id: String,
+    pub child_room_id: String,
+    pub order_key: String,
+    pub suggested: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixCryptoAccountRow {
+    pub account_id: i64,
+    pub device_id: String,
+    pub olm_account_pickle: String,
+    pub cross_signing_json: String,
+    pub backup_version: String,
+    pub backup_key_b64: String,
+    pub ssss_default_key_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixDeviceRow {
+    pub account_id: i64,
+    pub user_id: String,
+    pub device_id: String,
+    pub display_name: String,
+    pub curve25519_key: String,
+    pub ed25519_key: String,
+    pub trust: String,
+    pub algorithms_json: String,
+    pub signatures_json: String,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixOlmSessionRow {
+    pub account_id: i64,
+    pub sender_key: String,
+    pub session_id: String,
+    pub pickle: String,
+    pub created_at: i64,
+    pub last_used: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixMegolmInboundRow {
+    pub account_id: i64,
+    pub room_id: String,
+    pub sender_key: String,
+    pub session_id: String,
+    pub pickle: String,
+    pub forwarding_chain_json: String,
+    pub backed_up: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixMegolmOutboundRow {
+    pub account_id: i64,
+    pub room_id: String,
+    pub session_id: String,
+    pub pickle: String,
+    pub created_at: i64,
+    pub message_count: i64,
+    pub shared_devices_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixAccountDataRow {
+    pub account_id: i64,
+    pub room_id: String,
+    pub event_type: String,
+    pub content_json: String,
 }

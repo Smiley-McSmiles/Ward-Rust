@@ -18,12 +18,11 @@ use ward_storage::message_status;
 use ward_storage::util::bare_jid;
 use ward_storage::{DbHandle, NewAttachment, NewMessage, PendingOpRow, ScheduledRow};
 use ward_xmpp::stanzas::{
-    self, ChatState, MarkerKind, ParsedMessage, WrapperKind, NS_CLIENT, NS_HINTS,
+    self, ChatState, MarkerKind, ParsedMessage, WrapperKind, NS_HINTS,
 };
 use ward_xmpp::{pep, Element};
 
 use crate::core::Core;
-use crate::i18n::tr;
 use crate::models::{ChatRuntime, CoreError, CoreEvent, IncomingMessage, MessageView, Result};
 use crate::pep::{whitelist_publish_options, Pep};
 use crate::search::index_text;
@@ -414,7 +413,7 @@ impl ChatService {
             return;
         }
 
-        if let Some((room, reason, password)) = pm.direct_invite.clone() {
+        if let Some((room, password, reason)) = pm.direct_invite.clone() {
             let room_bare = bare_jid(&room);
             if !core.roster.is_blocked(account_id, &from_bare) {
                 let _ = core
@@ -784,9 +783,10 @@ impl ChatService {
 
         let mut reply_to = String::new();
         let mut reply_to_jid = String::new();
-        if let Some((ref to_id, ref to_jid)) = inc.pm.reply_to {
-            reply_to = to_id.clone();
-            reply_to_jid = to_jid.clone();
+        if let Some((ref first, ref second)) = inc.pm.reply_to {
+            let (resolved_id, resolved_jid) = resolve_reply_pair(first, second);
+            reply_to = resolved_id.to_string();
+            reply_to_jid = resolved_jid.to_string();
             let rt_clone = reply_to.clone();
             if let Ok(Some(target_row)) = self
                 .db
@@ -877,6 +877,7 @@ impl ChatService {
             },
             error: inc.decrypt_error.clone(),
             extra: Value::Object(extra),
+            thread_root_id: String::new(),
         };
 
         let fts = (!clean_body.is_empty()).then(|| index_text(&clean_body, inc.pm.markdown));
@@ -1172,6 +1173,49 @@ impl ChatService {
         ch_row.mentions = 0;
         let _ = core.chats.save(&ch_row).await;
 
+        if let Some(mx) = core.backends.get_matrix(chat.row.account_id)
+            && mx.online()
+        {
+            let encrypted = core.e2e.method(&chat) == "matrix_e2ee";
+            let reply_id = reply_to.and_then(|r| {
+                r.row
+                    .stanza_id
+                    .as_deref()
+                    .or(r.row.msg_id.as_deref())
+                    .map(str::to_string)
+            });
+            let thread_root = (!view.row.thread_root_id.is_empty())
+                .then(|| view.row.thread_root_id.clone());
+            let ev_id = mx
+                .send_text(
+                    &chat,
+                    text,
+                    reply_id.as_deref(),
+                    thread_root.as_deref(),
+                    encrypted,
+                )
+                .await?;
+            let mid = view.row.id;
+            let ev_c = ev_id.clone();
+            let _ = self
+                .db
+                .run(move |db| {
+                    db.update_message_status(mid, message_status::SENT, "")?;
+                    db.update_message_sent_ids(
+                        mid,
+                        &ev_c,
+                        if encrypted { "matrix_e2ee" } else { "" },
+                    )?;
+                    Ok(())
+                })
+                .await;
+            return Ok(core
+                .chats
+                .reload_message(chat.row.id, view.row.id)
+                .await?
+                .unwrap_or(view));
+        }
+
         if let Some(sess) = core.sessions.get(chat.row.account_id)
             && sess.online()
         {
@@ -1198,19 +1242,13 @@ impl ChatService {
         let mtype = if chat.is_group() { "groupchat" } else { "chat" };
         let mut msg = session.new_message(&chat.row.jid, mtype, view.row.msg_id.as_deref());
         if let Some(ref oid) = view.row.origin_id {
-            msg.add_child(Element::new("origin-id", stanzas::NS_SID).with_attr("id", oid));
+            stanzas::add_origin_id(&mut msg, oid);
         }
 
         let mut body_text = view.row.body.clone();
         if let Some(rt) = reply_to
             && !view.row.reply_to.is_empty()
         {
-            let mut reply_el =
-                Element::new("reply", stanzas::NS_REPLY).with_attr("id", &view.row.reply_to);
-            if !view.row.reply_to_jid.is_empty() {
-                reply_el.set_attr("to", &view.row.reply_to_jid);
-            }
-            msg.add_child(reply_el);
             let quote: String = rt
                 .row
                 .body
@@ -1218,20 +1256,14 @@ impl ChatService {
                 .map(|l| format!("> {l}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            if !quote.is_empty() {
-                let prefix = format!("{quote}\n");
-                let chars = prefix.chars().count();
-                body_text = format!("{prefix}{body_text}");
-                msg.add_child(
-                    Element::new("fallback", stanzas::NS_FALLBACK)
-                        .with_attr("for", stanzas::NS_REPLY)
-                        .with_child(
-                            Element::new("body", stanzas::NS_FALLBACK)
-                                .with_attr("start", "0")
-                                .with_attr("end", chars.to_string()),
-                        ),
-                );
-            }
+            let prefix = if quote.is_empty() {
+                String::new()
+            } else {
+                let p = format!("{quote}\n");
+                body_text = format!("{p}{body_text}");
+                p
+            };
+            stanzas::add_reply(&mut msg, &view.row.reply_to_jid, &view.row.reply_to, &prefix);
         }
 
         // Append attachment share URL(s) to the wire <body> (matching Python Ward's
@@ -1248,36 +1280,31 @@ impl ChatService {
             }
         }
 
-        msg.add_child(Element::new("body", NS_CLIENT).with_text(body_text));
+        stanzas::set_body(&mut msg, &body_text);
         if view.row.is_markdown {
-            msg.add_child(Element::new("markdown", crate::NS_MARKDOWN));
+            stanzas::add_markdown_flag(&mut msg);
         }
         if silent {
-            msg.add_child(Element::new("silent", stanzas::NS_SILENT));
+            stanzas::add_silent(&mut msg);
         }
         for fi in file_infos {
             if !fi.encrypted {
-                let mut oob = Element::new("x", stanzas::NS_OOB);
-                oob.add_child(Element::new("url", stanzas::NS_OOB).with_text(&fi.url));
-                if !fi.desc.is_empty() {
-                    oob.add_child(Element::new("desc", stanzas::NS_OOB).with_text(&fi.desc));
-                }
-                msg.add_child(oob);
+                stanzas::add_oob(&mut msg, &fi.url, &fi.desc);
                 stanzas::add_file_sharing(&mut msg, fi, "inline");
             }
         }
         let is_saved = chat.row.jid == bare_jid(&session.jid());
         if !chat.is_group() && !is_saved {
-            msg.add_child(Element::new("request", stanzas::NS_RECEIPTS));
+            stanzas::add_receipt_request(&mut msg);
         }
-        msg.add_child(Element::new("markable", stanzas::NS_MARKERS));
+        stanzas::add_markable(&mut msg);
         if self
             .core()
             .is_some_and(|c| c.settings.get_bool("chats.send_typing"))
         {
-            msg.add_child(Element::new("active", stanzas::NS_CHATSTATES));
+            stanzas::add_chat_state(&mut msg, ChatState::Active);
         }
-        msg.add_child(Element::new("store", NS_HINTS));
+        stanzas::add_hint(&mut msg, "store");
         msg
     }
 
@@ -1393,18 +1420,7 @@ impl ChatService {
             .sessions
             .get(chat.row.account_id)
             .ok_or_else(|| CoreError::NotConnected("account offline".into()))?;
-        let silent = view
-            .row
-            .extra
-            .get("silent")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let file_infos: Vec<stanzas::FileInfo> = view
-            .row
-            .extra
-            .get("file_infos")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
+        let (silent, file_infos) = extract_outbox_meta(&view);
         self.transmit(&session, &chat, &view, &file_infos, None, silent)
             .await
     }
@@ -1421,13 +1437,10 @@ impl ChatService {
             if let Some(chat) = core.chats.get(row.chat_id)
                 && let Ok(Some(view)) = core.chats.reload_message(row.chat_id, row.id).await
             {
-                let silent = view
-                    .row
-                    .extra
-                    .get("silent")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let _ = self.transmit(session, &chat, &view, &[], None, silent).await;
+                let (silent, file_infos) = extract_outbox_meta(&view);
+                let _ = self
+                    .transmit(session, &chat, &view, &file_infos, None, silent)
+                    .await;
             }
         }
     }
@@ -1449,19 +1462,24 @@ impl ChatService {
             .or_else(|| msg.row.origin_id.clone())
             .ok_or_else(|| CoreError::Other("message has no ID to correct".into()))?;
         let is_md = core.settings.get_bool("chats.markdown");
-        if let Some(sess) = core.sessions.get(chat.row.account_id)
+        if let Some(mx) = core.backends.get_matrix(chat.row.account_id)
+            && mx.online()
+        {
+            let encrypted = core.e2e.method(&chat) == "matrix_e2ee";
+            mx.send_edit(&chat, &target_id, new_text, encrypted).await?;
+        } else if let Some(sess) = core.sessions.get(chat.row.account_id)
             && sess.online()
         {
             let mtype = if chat.is_group() { "groupchat" } else { "chat" };
             let sid = Uuid::new_v4().to_string();
             let mut st = sess.new_message(&chat.row.jid, mtype, Some(&sid));
-            st.add_child(Element::new("origin-id", stanzas::NS_SID).with_attr("id", &sid));
-            st.add_child(Element::new("body", NS_CLIENT).with_text(new_text));
-            st.add_child(Element::new("replace", stanzas::NS_CORRECT).with_attr("id", target_id));
+            stanzas::add_origin_id(&mut st, &sid);
+            stanzas::set_body(&mut st, new_text);
+            stanzas::add_correction(&mut st, &target_id);
             if is_md {
-                st.add_child(Element::new("markdown", crate::NS_MARKDOWN));
+                stanzas::add_markdown_flag(&mut st);
             }
-            st.add_child(Element::new("store", NS_HINTS));
+            stanzas::add_hint(&mut st, "store");
             match core.e2e.encrypt(&sess, &chat, &st).await {
                 Ok((out, _)) => sess.send_stanza_async(out).await?,
                 Err(CoreError::OnlyThisDevice) => {}
@@ -1547,15 +1565,18 @@ impl ChatService {
                 .or_else(|| msg.row.msg_id.clone())
         }
         .ok_or_else(|| CoreError::Other("message has no ID to retract".into()))?;
-        if let Some(sess) = core.sessions.get(chat.row.account_id)
+        if let Some(mx) = core.backends.get_matrix(chat.row.account_id)
+            && mx.online()
+        {
+            mx.redact(&chat.row.jid, &target_id, None).await?;
+        } else if let Some(sess) = core.sessions.get(chat.row.account_id)
             && sess.online()
         {
             let mtype = if chat.is_group() { "groupchat" } else { "chat" };
             let sid = Uuid::new_v4().to_string();
             let mut st = sess.new_message(&chat.row.jid, mtype, Some(&sid));
-            st.add_child(Element::new("origin-id", stanzas::NS_SID).with_attr("id", &sid));
-            st.add_child(Element::new("retract", stanzas::NS_RETRACT).with_attr("id", target_id));
-            st.add_child(Element::new("store", NS_HINTS));
+            stanzas::add_origin_id(&mut st, &sid);
+            stanzas::add_retraction(&mut st, &target_id);
             match core.e2e.encrypt(&sess, &chat, &st).await {
                 Ok((out, _)) => sess.send_stanza_async(out).await?,
                 Err(CoreError::OnlyThisDevice) => {}
@@ -1598,26 +1619,78 @@ impl ChatService {
             .filter(|r| r.includes_me)
             .map(|r| r.emoji.clone())
             .collect();
-        if let Some(pos) = mine.iter().position(|e| e == emoji) {
+        let removing = if let Some(pos) = mine.iter().position(|e| e == emoji) {
             mine.remove(pos);
+            true
         } else {
             mine.push(emoji.to_string());
-        }
+            false
+        };
 
-        if let Some(sess) = core.sessions.get(chat.row.account_id)
+        let ts = timestamp_ms();
+        if let Some(mx) = core.backends.get_matrix(chat.row.account_id)
+            && mx.online()
+        {
+            if removing {
+                mx.retract_reaction(chat.row.id, msg.row.id, &chat.row.jid, &target_id, &own, emoji)
+                    .await?;
+            } else {
+                match mx.send_reaction(&chat.row.jid, &target_id, emoji).await {
+                    Ok(react_ev_id) if !react_ev_id.is_empty() => {
+                        let cid = chat.row.id;
+                        let mid = msg.row.id;
+                        let own_c = own.clone();
+                        let em_c = emoji.to_string();
+                        self.db
+                            .run(move |db| {
+                                db.record_matrix_reaction_event(
+                                    cid,
+                                    mid,
+                                    &react_ev_id,
+                                    &own_c,
+                                    &em_c,
+                                    ts,
+                                )
+                            })
+                            .await?;
+                    }
+                    Ok(_) => {}
+                    Err(CoreError::Matrix(ward_matrix::MatrixError::Api {
+                        ref errcode,
+                        ..
+                    })) if errcode == "M_DUPLICATE_ANNOTATION" => {
+                        if let Ok(ids) = mx
+                            .find_own_reaction_event_ids(&chat.row.jid, &target_id, emoji)
+                            .await
+                        {
+                            let cid = chat.row.id;
+                            let mid = msg.row.id;
+                            let own_c = own.clone();
+                            let em_c = emoji.to_string();
+                            let _ = self
+                                .db
+                                .run(move |db| {
+                                    for rid in ids {
+                                        db.record_matrix_reaction_event(
+                                            cid, mid, &rid, &own_c, &em_c, ts,
+                                        )?;
+                                    }
+                                    Ok(())
+                                })
+                                .await;
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        } else if let Some(sess) = core.sessions.get(chat.row.account_id)
             && sess.online()
         {
             let mtype = if chat.is_group() { "groupchat" } else { "chat" };
             let sid = Uuid::new_v4().to_string();
             let mut st = sess.new_message(&chat.row.jid, mtype, Some(&sid));
-            st.add_child(Element::new("origin-id", stanzas::NS_SID).with_attr("id", &sid));
-            let mut react_el =
-                Element::new("reactions", stanzas::NS_REACTIONS).with_attr("id", target_id);
-            for e in &mine {
-                react_el.add_child(Element::new("reaction", stanzas::NS_REACTIONS).with_text(e));
-            }
-            st.add_child(react_el);
-            st.add_child(Element::new("store", NS_HINTS));
+            stanzas::add_origin_id(&mut st, &sid);
+            stanzas::add_reactions(&mut st, &target_id, &mine);
             match core.e2e.encrypt(&sess, chat, &st).await {
                 Ok((out, _)) => sess.send_stanza_async(out).await?,
                 Err(CoreError::OnlyThisDevice) => {}
@@ -1628,7 +1701,6 @@ impl ChatService {
         let mid = msg.row.id;
         let own_c = own.clone();
         let mine_c = mine.clone();
-        let ts = timestamp_ms();
         self.db
             .run(move |db| db.set_reactions(mid, &own_c, &mine_c, ts))
             .await?;
@@ -1824,10 +1896,26 @@ impl ChatService {
                     .get("how")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(2) as i32;
-                let _ = self
+                let patch = (how == 3).then(|| {
+                    let sender = op
+                        .payload
+                        .get("sender")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let mut m = Map::new();
+                    m.insert("moderated_by".into(), json!(sender));
+                    m
+                });
+                if let Ok(paths) = self
                     .db
-                    .run(move |db| db.retract_message(mid, how, None))
-                    .await;
+                    .run(move |db| db.retract_message(mid, how, patch.as_ref()))
+                    .await
+                    && let Some(core) = self.core()
+                {
+                    for p in paths {
+                        core.files.forget(&p);
+                    }
+                }
             }
             "correction" => {
                 let body = op
@@ -1937,6 +2025,14 @@ impl ChatService {
         core.emit(CoreEvent::UnreadChanged);
         core.notifier.chat_read(chat_id);
 
+        if let Some(mx) = core.backends.get_matrix(chat.row.account_id)
+            && mx.online()
+            && let Ok(Some(row)) = self.db.run(move |db| db.get_message(latest)).await
+            && let Some(ev_id) = row.stanza_id.as_deref().or(row.msg_id.as_deref())
+        {
+            let _ = mx.mark_read(&chat.row.jid, ev_id).await;
+        }
+
         if let Some(sess) = core.sessions.get(chat.row.account_id)
             && sess.online()
             && let Ok(Some(row)) = self.db.run(move |db| db.get_message(latest)).await
@@ -2032,6 +2128,13 @@ impl ChatService {
             .write()
             .unwrap()
             .insert(chat_id, state.to_string());
+        if let Some(mx) = core.backends.get_matrix(chat.row.account_id)
+            && mx.online()
+            && core.settings.get_bool("chats.send_typing")
+        {
+            let _ = mx.send_typing(&chat.row.jid, state == "composing").await;
+            return;
+        }
         if let Some(sess) = core.sessions.get(chat.row.account_id)
             && sess.online()
             && core.settings.get_bool("chats.send_typing")
@@ -2376,7 +2479,52 @@ fn build_incoming_attachments(pm: &ParsedMessage, body: &mut String) -> Vec<NewA
     out
 }
 
-#[allow(dead_code)]
-fn _unused_tr(s: &str) -> String {
-    tr(s)
+/// Extract `(silent, file_infos)` metadata stored in `extra` for queued/retried outgoing messages.
+fn extract_outbox_meta(view: &MessageView) -> (bool, Vec<stanzas::FileInfo>) {
+    let silent = view
+        .row
+        .extra
+        .get("silent")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let file_infos: Vec<stanzas::FileInfo> = view
+        .row
+        .extra
+        .get("file_infos")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    (silent, file_infos)
+}
+
+/// Resolve XEP-0461 `ParsedMessage.reply_to` `(to_jid, msg_id)` into `(msg_id, to_jid)`,
+/// while remaining compatible with callers that supply `(msg_id, to_jid)`.
+fn resolve_reply_pair<'a>(first: &'a str, second: &'a str) -> (&'a str, &'a str) {
+    if second.is_empty() && !first.is_empty() {
+        return (first, second);
+    }
+    if !first.is_empty() && !first.contains('@') && second.contains('@') {
+        return (first, second);
+    }
+    (second, first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_reply_pair_handles_standard_and_compat_orders() {
+        // Standard stanzas::parse_message order: (to_jid, msg_id)
+        assert_eq!(
+            resolve_reply_pair("alice@example.org/phone", "orig-42"),
+            ("orig-42", "alice@example.org/phone")
+        );
+        // XEP-0461 without `to` attribute: ("", msg_id)
+        assert_eq!(resolve_reply_pair("", "orig-42"), ("orig-42", ""));
+        // Backwards-compatible order: (msg_id, to_jid)
+        assert_eq!(
+            resolve_reply_pair("msg-1", "alice@example.com"),
+            ("msg-1", "alice@example.com")
+        );
+    }
 }

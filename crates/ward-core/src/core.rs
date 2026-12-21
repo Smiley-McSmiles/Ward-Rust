@@ -8,11 +8,13 @@ use std::time::Duration;
 
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
+use ward_storage::models::Protocol;
 use ward_storage::util::bare_jid;
 use ward_storage::{Database, DbHandle, SecretMode, SecretStore, Settings, WardPaths};
 
 use crate::accounts::Accounts;
 use crate::admin::AdminService;
+use crate::backend::{AccountBackend, ResyncReport, SessionRegistry};
 use crate::calls::CallService;
 use crate::chat::ChatService;
 use crate::chats::Chats;
@@ -21,7 +23,7 @@ use crate::e2e::E2E;
 use crate::files::Files;
 use crate::history::HistoryService;
 use crate::http::HttpClient;
-use crate::models::{AccountState, CoreEvent, Result};
+use crate::models::{CoreEvent, Result};
 use crate::muc::MucService;
 use crate::notify::Notifier;
 use crate::omemo::OmemoService;
@@ -44,6 +46,7 @@ pub struct Core {
     pub pep: Pep,
     pub accounts: Accounts,
     pub sessions: SessionManager,
+    pub backends: SessionRegistry,
     pub disco: DiscoService,
     pub admin: AdminService,
     pub roster: Roster,
@@ -98,6 +101,7 @@ impl Core {
             pep: Pep::new(),
             accounts: Accounts::new(weak.clone(), db.clone(), secrets.clone()),
             sessions: SessionManager::new(weak.clone()),
+            backends: SessionRegistry::new(weak.clone()),
             disco: DiscoService::new(weak.clone(), db.clone()),
             admin: AdminService::new(weak.clone()),
             roster: Roster::new(weak.clone(), db.clone(), paths.clone()),
@@ -237,18 +241,34 @@ impl Core {
             return Err(crate::models::CoreError::AccountNotFound(account_id));
         };
         let mode = SecretMode::from_str_lossy(&acc.option_str("store_password"));
+        let secret_key = match acc.row.protocol {
+            Protocol::Xmpp => "password",
+            Protocol::Matrix => "matrix_access_token",
+        };
         let pw = self
             .secrets
-            .lookup(&acc.row.jid, mode, "password")
+            .lookup(&acc.row.jid, mode, secret_key)
             .await
             .ok()
             .flatten();
-        let sess = self.sessions.session_for(account_id);
-        sess.start(pw.as_deref()).await
+        match acc.row.protocol {
+            Protocol::Xmpp => {
+                let sess = self.sessions.session_for(account_id);
+                self.backends
+                    .insert(account_id, AccountBackend::Xmpp(sess.clone()));
+                sess.start(pw.as_deref()).await
+            }
+            Protocol::Matrix => {
+                let mx = self.backends.matrix_session_for(account_id);
+                mx.start(pw.as_deref()).await
+            }
+        }
     }
 
     pub async fn disconnect_account(&self, account_id: i64, unavailable: bool) {
-        if let Some(sess) = self.sessions.get(account_id) {
+        if let Some(backend) = self.backends.get(account_id) {
+            backend.stop(unavailable).await;
+        } else if let Some(sess) = self.sessions.get(account_id) {
             sess.stop(unavailable).await;
         }
     }
@@ -267,14 +287,92 @@ impl Core {
 
     pub fn on_account_offline(&self, account_id: i64) {
         self.muc.on_offline(account_id);
-        if let Some(c) = self.sessions.get(account_id).and_then(|s| s.core()) {
+        let core_opt = self
+            .sessions
+            .get(account_id)
+            .and_then(|s| s.core())
+            .or_else(|| {
+                self.backends
+                    .get_matrix(account_id)
+                    .and_then(|m| m.core())
+            });
+        if let Some(c) = core_opt {
             self.spawn(async move {
                 c.calls.account_offline(account_id).await;
             });
         }
     }
 
+    /// Run XMPP MAM catch-up and Matrix `/sync` + key backup restore concurrently.
+    pub async fn resync_history(&self, account_filter: Option<i64>) -> ResyncReport {
+        let mut report = ResyncReport::default();
+        let backends: Vec<AccountBackend> = match account_filter {
+            Some(aid) => self.backends.get(aid).into_iter().collect(),
+            None => self.backends.online_accounts(),
+        };
+
+        for backend in backends {
+            match backend {
+                AccountBackend::Xmpp(sess) => {
+                    match self.history.sync_account(sess.account_id).await {
+                        Ok(n) => report.xmpp_messages += n,
+                        Err(e) => report.errors.push(format!("XMPP {}: {e}", sess.account_id)),
+                    }
+                }
+                AccountBackend::Matrix(mx) => match mx.resync_history().await {
+                    Ok((msgs, keys)) => {
+                        report.matrix_messages += msgs;
+                        report.restored_keys += keys;
+                    }
+                    Err(e) => report.errors.push(format!("Matrix {}: {e}", mx.account_id)),
+                },
+            }
+        }
+        report
+    }
+
+    /// Set presence across one or all connected accounts (XMPP + Matrix).
+    pub async fn set_presence(&self, account_id: Option<i64>, show: &str, status: &str) {
+        let backends: Vec<AccountBackend> = match account_id {
+            Some(aid) => self.backends.get(aid).into_iter().collect(),
+            None => self.backends.online_accounts(),
+        };
+        for backend in backends {
+            match backend {
+                AccountBackend::Xmpp(sess) => {
+                    let _ = sess.send_presence(show, status, None, None, &[]);
+                }
+                AccountBackend::Matrix(mx) => {
+                    let _ = mx.set_presence(show, status).await;
+                }
+            }
+        }
+    }
+
     pub async fn accept_request(&self, account_id: i64, jid: &str) -> Result<()> {
+        let is_matrix = self
+            .accounts
+            .get(account_id)
+            .is_some_and(|a| a.row.protocol == Protocol::Matrix);
+        if is_matrix {
+            if let Some(mx) = self.backends.get_matrix(account_id)
+                && mx.online()
+            {
+                return mx.accept_room_invite(jid).await.map(|_| ());
+            }
+            if let Some(mut chat) = self
+                .chats
+                .find(account_id, jid, "groupchat")
+                .or_else(|| self.chats.find(account_id, jid, "chat"))
+            {
+                chat.row.is_request = false;
+                chat.row.open = true;
+                let _ = self.chats.save(&chat.row).await;
+            }
+            let _ = self.requests.remove(account_id, jid).await;
+            return Ok(());
+        }
+
         let bare = bare_jid(jid);
         if let Some(req) = self.requests.find(account_id, &bare) {
             if req.kind == "muc_invite" {
@@ -297,6 +395,27 @@ impl Core {
     }
 
     pub async fn decline_request(&self, account_id: i64, jid: &str, block: bool) -> Result<()> {
+        let is_matrix = self
+            .accounts
+            .get(account_id)
+            .is_some_and(|a| a.row.protocol == Protocol::Matrix);
+        if is_matrix {
+            if let Some(mx) = self.backends.get_matrix(account_id)
+                && mx.online()
+            {
+                return mx.decline_room_invite(jid).await;
+            }
+            if let Some(chat) = self
+                .chats
+                .find(account_id, jid, "groupchat")
+                .or_else(|| self.chats.find(account_id, jid, "chat"))
+            {
+                let _ = self.chats.delete_chat(chat.row.id).await;
+            }
+            let _ = self.requests.remove(account_id, jid).await;
+            return Ok(());
+        }
+
         let bare = bare_jid(jid);
         if let Some(sess) = self.sessions.get(account_id) {
             if block {
@@ -352,6 +471,7 @@ impl Core {
     }
 
     pub async fn shutdown(&self) {
+        self.backends.stop_all().await;
         self.sessions.stop_all().await;
         self.messaging.shutdown();
         let handles = std::mem::take(&mut *self.bg_tasks.write().unwrap());
@@ -359,6 +479,65 @@ impl Core {
             h.abort();
         }
         let _ = self.settings.flush();
-        let _ = AccountState::Offline;
+    }
+
+    fn effective_matrix_bool(&self, account_id: i64, acct_key: &str, global_key: &str) -> bool {
+        if let Some(acc) = self.accounts.get(account_id) {
+            match acc.option_str(acct_key).as_str() {
+                "on" => return true,
+                "off" => return false,
+                _ => {}
+            }
+        }
+        self.settings.get_bool(global_key)
+    }
+
+    pub fn effective_matrix_encrypt_new_rooms(&self, account_id: i64) -> bool {
+        self.effective_matrix_bool(account_id, "encrypt_new_rooms", "matrix.encrypt_new_rooms")
+    }
+
+    pub fn effective_matrix_private_read_receipts(&self, account_id: i64) -> bool {
+        self.effective_matrix_bool(
+            account_id,
+            "private_read_receipts",
+            "matrix.private_read_receipts",
+        )
+    }
+
+    pub fn effective_matrix_block_unverified(&self, account_id: i64) -> bool {
+        self.effective_matrix_bool(account_id, "block_unverified", "matrix.block_unverified")
+    }
+
+    pub fn effective_matrix_prefer_rtc(&self, account_id: i64) -> bool {
+        self.effective_matrix_bool(account_id, "prefer_matrix_rtc", "matrix.prefer_matrix_rtc")
+    }
+
+    pub fn effective_matrix_auto_backup(&self, account_id: i64) -> bool {
+        self.effective_matrix_bool(account_id, "auto_backup", "matrix.auto_backup")
+    }
+
+    pub fn effective_matrix_sync_mode(&self, account_id: i64) -> String {
+        if let Some(acc) = self.accounts.get(account_id) {
+            let mode = acc.option_str("sync_mode");
+            if !mode.is_empty() && mode != "default" {
+                return mode;
+            }
+        }
+        let g = self.settings.get_str("matrix.sync_mode");
+        if g.is_empty() { "auto".to_string() } else { g }
+    }
+
+    pub async fn get_or_create_matrix_saved_messages(&self, account_id: i64) -> Result<String> {
+        let Some(mx) = self.backends.get_matrix(account_id) else {
+            return Err(crate::models::CoreError::NotConnected(format!(
+                "Matrix account {account_id} is not active"
+            )));
+        };
+        mx.get_or_create_saved_messages_room().await
+    }
+
+    pub fn share_account_uri(&self, account_id: i64) -> Option<String> {
+        let acc = self.accounts.get(account_id)?;
+        Some(crate::qr::share_account_uri(acc.row.protocol, &acc.row.jid))
     }
 }

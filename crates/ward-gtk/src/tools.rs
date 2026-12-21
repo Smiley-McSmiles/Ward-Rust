@@ -9,7 +9,8 @@ use gtk4 as gtk;
 use gtk::glib;
 use libadwaita as adw;
 use libadwaita::prelude::*;
-use ward_core::CoreEvent;
+use ward_core::{CoreEvent, Protocol};
+use ward_matrix::discovery as mx_discovery;
 use ward_storage::util::domain_part;
 use ward_xmpp::Element;
 
@@ -23,7 +24,7 @@ const MAX_LINES: i32 = 4000;
 
 pub fn show_xml_console(ctx: Arc<AppContext>) {
     let win = adw::Window::builder()
-        .title("XML console")
+        .title("Protocol Console")
         .default_width(760)
         .default_height(640)
         .build();
@@ -433,22 +434,32 @@ pub fn show_disco_browser(
     };
     let base = BaseDialog::new(
         Arc::clone(&ctx),
-        "Service discovery",
+        "Server Discovery",
         None,
         600,
         680,
         false,
     );
-    let dom = domain_part(&acc.row.jid).to_string();
+    let is_matrix = acc.row.protocol == Protocol::Matrix;
+    let dom = if is_matrix {
+        acc.row
+            .jid
+            .split_once(':')
+            .map(|(_, s)| s.to_string())
+            .unwrap_or_else(|| acc.row.homeserver_url.clone())
+    } else {
+        domain_part(&acc.row.jid).to_string()
+    };
     let grp = base.group("", "");
     let jid_row = adw::EntryRow::builder()
-        .title("Address")
+        .title(if is_matrix { "Matrix server" } else { "Address" })
         .text(&dom)
         .show_apply_button(true)
         .build();
     let node_row = adw::EntryRow::builder()
         .title("Node (optional)")
         .show_apply_button(true)
+        .visible(!is_matrix)
         .build();
     grp.add(&jid_row);
     grp.add(&node_row);
@@ -482,6 +493,38 @@ pub fn show_disco_browser(
             let bc2 = Rc::clone(&bc);
             b.ctx.spawn_bg(
                 async move {
+                    if is_matrix {
+                        let http = ward_matrix::http::MatrixHttp::new(&ward_matrix::MatrixConfig {
+                            homeserver_url: if jid.starts_with("http") {
+                                jid.clone()
+                            } else {
+                                format!("https://{jid}")
+                            },
+                            ..Default::default()
+                        })?;
+                        let disc = mx_discovery::discover_server(&http, &jid).await?;
+                        let hs_http = ward_matrix::http::MatrixHttp::new(&ward_matrix::MatrixConfig {
+                            homeserver_url: disc.homeserver_url.clone(),
+                            ..Default::default()
+                        })?;
+                        let versions = mx_discovery::get_versions(&hs_http).await.ok();
+                        let auth_meta = mx_discovery::get_auth_metadata(&hs_http).await.ok();
+
+                        let mut rows: Vec<(String, String)> = vec![
+                            ("Homeserver URL".into(), disc.homeserver_url.clone()),
+                        ];
+                        if let Some(id_srv) = disc.identity_server_url {
+                            rows.push(("Identity Server".into(), id_srv));
+                        }
+                        if let Some(am) = auth_meta {
+                            rows.push(("OIDC Issuer".into(), am.issuer));
+                            rows.push(("OIDC Auth Endpoint".into(), am.authorization_endpoint));
+                        }
+                        let feats: Vec<String> = versions
+                            .map(|v| v.versions)
+                            .unwrap_or_default();
+                        return Ok::<_, ward_core::CoreError>(Err((rows, feats)));
+                    }
                     let sess = core
                         .sessions
                         .get(account_id)
@@ -491,14 +534,34 @@ pub fn show_disco_browser(
                         })?;
                     let info = core.disco.info(&sess, Some(&jid), &node).await?;
                     let items = core.disco.items(&sess, Some(&jid), &node).await.unwrap_or_default();
-                    Ok::<_, ward_core::CoreError>((info, items))
+                    Ok::<_, ward_core::CoreError>(Ok((info, items)))
                 },
                 move |res| {
                     for g in rg2.borrow_mut().drain(..) {
                         b2.page.remove(&g);
                     }
                     match res {
-                        Ok((info, items)) => {
+                        Ok(Err((mx_rows, mx_versions))) => {
+                            let ident = b2.group("Matrix Homeserver Discovery", "");
+                            rg2.borrow_mut().push(ident.clone());
+                            for (k, v) in mx_rows {
+                                ident.add(
+                                    &adw::ActionRow::builder()
+                                        .title(widgets::escape(&k))
+                                        .subtitle(widgets::escape(&v))
+                                        .subtitle_selectable(true)
+                                        .build(),
+                                );
+                            }
+                            if !mx_versions.is_empty() {
+                                let feat_grp = b2.group("Supported Matrix Versions", "");
+                                rg2.borrow_mut().push(feat_grp.clone());
+                                for v in mx_versions {
+                                    feat_grp.add(&adw::ActionRow::builder().title(widgets::escape(&v)).build());
+                                }
+                            }
+                        }
+                        Ok(Ok((info, items))) => {
                             let ident = b2.group("Identities", "");
                             rg2.borrow_mut().push(ident.clone());
                             for id in &info.identities {

@@ -39,8 +39,7 @@ struct XmlRingBuffer {
 }
 
 impl XmlRingBuffer {
-    fn push(&mut self, incoming: bool, text: String) {
-        let masked = mask_secrets(&text);
+    fn push(&mut self, incoming: bool, masked: String) {
         let len = masked.len();
         self.entries.push_back(XmlLogEntry {
             timestamp: util::now_secs(),
@@ -65,14 +64,33 @@ fn mask_secrets(xml: &str) -> String {
     let mut out = xml.to_string();
     for tag in ["password", "auth", "response"] {
         let open = format!("<{tag}");
-        if let Some(start) = out.find(&open)
-            && let Some(gt) = out[start..].find('>')
-        {
-            let content_start = start + gt + 1;
-            let close = format!("</{tag}>");
-            if let Some(end_rel) = out[content_start..].find(&close) {
-                out.replace_range(content_start..content_start + end_rel, "***");
+        let close = format!("</{tag}>");
+        let mut cursor = 0usize;
+        while let Some(rel) = out[cursor..].find(&open) {
+            let start = cursor + rel;
+            let after_name = start + open.len();
+            let boundary_ok = out
+                .as_bytes()
+                .get(after_name)
+                .is_some_and(|b| matches!(b, b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'));
+            if !boundary_ok {
+                cursor = after_name;
+                continue;
             }
+            let Some(gt_rel) = out[after_name..].find('>') else {
+                break;
+            };
+            let gt = after_name + gt_rel;
+            if gt > 0 && out.as_bytes()[gt - 1] == b'/' {
+                cursor = gt + 1;
+                continue;
+            }
+            let content_start = gt + 1;
+            let Some(end_rel) = out[content_start..].find(&close) else {
+                break;
+            };
+            out.replace_range(content_start..content_start + end_rel, "***");
+            cursor = content_start + 3 + close.len();
         }
     }
     out
@@ -243,39 +261,39 @@ impl AccountSession {
             return Ok(());
         }
 
-        let pw_opt = self.password.read().unwrap().clone();
-        let resolved_pw = match pw_opt {
-            Some(p) if !p.is_empty() => p,
-            _ => {
-                let mode = SecretMode::from_str_lossy(&acc.option_str("store_password"));
-                match core.secrets.lookup_or_fallback(&acc.row.jid, mode, "password").await {
-                    Ok(Some(p)) if !p.is_empty() => {
-                        *self.password.write().unwrap() = Some(p.clone());
-                        p
-                    }
-                    Ok(_) => {
-                        self.set_state(
-                            AccountState::Error,
-                            "",
-                            "Enter the password to connect",
-                            "password-needed",
-                        );
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        self.set_state(
-                            AccountState::Error,
-                            "",
-                            &format!("The keyring is not available: {e}"),
-                            "keyring",
-                        );
-                        return Ok(());
-                    }
+        let has_pw = self
+            .password
+            .read()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|p| !p.is_empty());
+        if !has_pw {
+            let mode = SecretMode::from_str_lossy(&acc.option_str("store_password"));
+            match core.secrets.lookup_or_fallback(&acc.row.jid, mode, "password").await {
+                Ok(Some(p)) if !p.is_empty() => {
+                    *self.password.write().unwrap() = Some(p);
+                }
+                Ok(_) => {
+                    self.set_state(
+                        AccountState::Error,
+                        "",
+                        "Enter the password to connect",
+                        "password-needed",
+                    );
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.set_state(
+                        AccountState::Error,
+                        "",
+                        &format!("The keyring is not available: {e}"),
+                        "keyring",
+                    );
+                    return Ok(());
                 }
             }
-        };
+        }
 
-        let _ = resolved_pw;
         self.wanted.store(true, Ordering::SeqCst);
         self.attempt.store(0, Ordering::SeqCst);
 
@@ -425,6 +443,12 @@ impl AccountSession {
             }
 
             cfg.sm_resume = self.sm_state.read().unwrap().clone();
+            if cfg.sm_resume.is_some()
+                && let Some((_, prev_res)) = self.bound_jid.read().unwrap().split_once('/')
+                && !prev_res.is_empty()
+            {
+                cfg.resource = Some(prev_res.to_string());
+            }
 
             let weak_self = Arc::downgrade(&self);
             cfg.pin_callback = Some(PinPromptCallback::new(move |info: CertInfo| {
@@ -668,35 +692,46 @@ impl AccountSession {
         let _ = self.send_stanza(reply);
     }
 
+    async fn persist_pinned_cert(&self, info: &CertInfo) -> Result<()> {
+        let Some(core) = self.core() else {
+            return Ok(());
+        };
+        let Some(acc) = core.accounts.get(self.account_id) else {
+            return Ok(());
+        };
+        let mut pins = acc
+            .row
+            .options
+            .get("pinned_certs")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        pins.retain(|p| {
+            p.get("sha256")
+                .and_then(|s| s.as_str())
+                .is_none_or(|s| !s.eq_ignore_ascii_case(&info.sha256))
+        });
+        pins.push(serde_json::json!({
+            "sha256": info.sha256,
+            "domain": info.domain,
+            "subject": info.subject,
+            "pinned_at": util::timestamp_secs(),
+        }));
+        core.accounts
+            .set_option(
+                self.account_id,
+                "pinned_certs",
+                serde_json::Value::Array(pins),
+            )
+            .await
+    }
+
     /// Resolve a pending certificate prompt (`accept`: true/false, `pin`: persist to `pinned_certs`).
     pub async fn resolve_cert_problem(&self, accept: bool, pin: bool) -> Result<()> {
         let pending = self.cert_responder.lock().unwrap().take();
         if let Some((info, tx)) = pending {
-            if accept && pin
-                && let Some(core) = self.core()
-                && let Some(acc) = core.accounts.get(self.account_id)
-            {
-                let mut pins = acc
-                    .row
-                    .options
-                    .get("pinned_certs")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                pins.push(serde_json::json!({
-                    "sha256": info.sha256,
-                    "domain": info.domain,
-                    "subject": info.subject,
-                    "pinned_at": util::timestamp_secs(),
-                }));
-                let _ = core
-                    .accounts
-                    .set_option(
-                        self.account_id,
-                        "pinned_certs",
-                        serde_json::Value::Array(pins),
-                    )
-                    .await;
+            if accept && pin {
+                let _ = self.persist_pinned_cert(&info).await;
             }
             let _ = tx.send(if accept {
                 CertPinDecision::Accept
@@ -710,30 +745,11 @@ impl AccountSession {
         let cert_info = self.last_cert_info.read().unwrap().clone();
         if accept && pin
             && let Some(info) = cert_info
-            && let Some(core) = self.core()
-            && let Some(acc) = core.accounts.get(self.account_id)
         {
-            let mut pins = acc
-                .row
-                .options
-                .get("pinned_certs")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            pins.push(serde_json::json!({
-                "sha256": info.sha256,
-                "domain": info.domain,
-                "subject": info.subject,
-                "pinned_at": util::timestamp_secs(),
-            }));
-            core.accounts
-                .set_option(
-                    self.account_id,
-                    "pinned_certs",
-                    serde_json::Value::Array(pins),
-                )
-                .await?;
-            if let Some(sess) = core.sessions.get(self.account_id) {
+            self.persist_pinned_cert(&info).await?;
+            if let Some(core) = self.core()
+                && let Some(sess) = core.sessions.get(self.account_id)
+            {
                 sess.start(None).await?;
             }
         }
@@ -825,12 +841,13 @@ impl AccountSession {
         if !devtools && !self.console_active.load(Ordering::SeqCst) {
             return;
         }
-        self.xml_history.lock().unwrap().push(incoming, xml.clone());
+        let masked = mask_secrets(&xml);
+        self.xml_history.lock().unwrap().push(incoming, masked.clone());
         if let Some(c) = self.core() {
             c.emit(CoreEvent::XmlStanza {
                 account_id: self.account_id,
                 incoming,
-                stanza: xml,
+                stanza: masked,
             });
         }
     }
@@ -899,5 +916,21 @@ impl SessionManager {
         for s in list {
             let _ = tokio::time::timeout(Duration::from_secs(4), s.stop(true)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mask_secrets;
+
+    #[test]
+    fn mask_secrets_redacts_all_occurrences_and_preserves_similar_tags() {
+        let xml = "<iq><auth mechanism='PLAIN'>secret1</auth><author>Alice</author><password>pw1</password><password>pw2</password><response xmlns='urn:ietf:params:xml:ns:xmpp-sasl'>tok</response></iq>";
+        let masked = mask_secrets(xml);
+        assert!(!masked.contains("secret1"));
+        assert!(!masked.contains("pw1"));
+        assert!(!masked.contains("pw2"));
+        assert!(!masked.contains(">tok<"));
+        assert!(masked.contains("<author>Alice</author>"));
     }
 }

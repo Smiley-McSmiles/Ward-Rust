@@ -136,6 +136,7 @@ pub fn chat_workdir(
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_prompt(
+    protocol: &str,
     chat_id: i64,
     sender_jid: &str,
     body: &str,
@@ -147,14 +148,24 @@ pub fn build_prompt(
     card_name: &str,
     persona: &str,
     interrupted_prev: bool,
+    thread_root_id: &str,
 ) -> String {
+    let proto = if protocol.trim().is_empty() {
+        "xmpp"
+    } else {
+        protocol.trim()
+    };
     let mut lines = vec![
-        "[Ward XMPP Bridge]".to_string(),
+        "[Ward Bridge]".to_string(),
+        format!("protocol: {proto}"),
         format!("chat_id: {chat_id}"),
         format!("from: {sender_jid}"),
         format!("role: {role}"),
         format!("ward_socket: {sock_path}"),
     ];
+    if !thread_root_id.is_empty() {
+        lines.push(format!("thread_root_id: {thread_root_id}"));
+    }
     if !workdir.is_empty() {
         lines.push(format!("workspace: {workdir}"));
         lines.push(format!(

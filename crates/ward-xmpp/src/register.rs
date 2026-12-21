@@ -13,7 +13,7 @@ use tokio_rustls::TlsConnector;
 use crate::client::{XmppClient, DEFAULT_CONNECT_TIMEOUT};
 use crate::forms::{self, DataForm, Field, FormKind};
 use crate::proxy::{self, ProxyConfig};
-use crate::resolver::{self, TlsMode};
+use crate::resolver::{self, Candidate, TlsMode};
 use crate::stanzas::parse_error;
 use crate::xml::{Element, StreamFrame, StreamFramer};
 use crate::{Result, XmppError, NS_CLIENT, NS_REGISTER, NS_STREAM, NS_TLS};
@@ -224,13 +224,41 @@ struct BareStream {
 
 impl BareStream {
     async fn open(domain: &str, opts: &RegisterOptions) -> Result<Self> {
-        let cands = resolver::candidates(
-            domain,
-            opts.host_override.as_deref(),
-            opts.port_override,
-            opts.tls_mode,
-        )
-        .await;
+        let cands = if opts.proxy.is_some() && opts.host_override.is_none() {
+            // Avoid leaking DNS queries outside the proxy when proxying without host override.
+            match opts.tls_mode {
+                TlsMode::Direct => vec![Candidate {
+                    host: domain.to_string(),
+                    port: opts.port_override.unwrap_or(5223),
+                    direct_tls: true,
+                }],
+                TlsMode::StartTls => vec![Candidate {
+                    host: domain.to_string(),
+                    port: opts.port_override.unwrap_or(5222),
+                    direct_tls: false,
+                }],
+                TlsMode::Auto => vec![
+                    Candidate {
+                        host: domain.to_string(),
+                        port: opts.port_override.unwrap_or(5222),
+                        direct_tls: false,
+                    },
+                    Candidate {
+                        host: domain.to_string(),
+                        port: opts.port_override.unwrap_or(5223),
+                        direct_tls: true,
+                    },
+                ],
+            }
+        } else {
+            resolver::candidates(
+                domain,
+                opts.host_override.as_deref(),
+                opts.port_override,
+                opts.tls_mode,
+            )
+            .await
+        };
         let provider = crate::client::ring_crypto_provider();
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let tls_cfg = ClientConfig::builder_with_provider(provider)
@@ -264,6 +292,9 @@ impl BareStream {
                 let mut framer = StreamFramer::new();
                 Self::restart(&mut stream, &mut framer, domain).await?;
                 let feats = Self::next_stanza(&mut stream, &mut framer).await?;
+                if feats.name == "error" && feats.ns == NS_STREAM {
+                    return Err(XmppError::Stream("server returned stream error".into()));
+                }
                 if !cand.direct_tls {
                     if feats.child("starttls", NS_TLS).is_none() {
                         return Err(XmppError::Tls("server does not offer STARTTLS".into()));
@@ -287,7 +318,10 @@ impl BareStream {
                     stream = RegStream::Tls(Box::new(tls));
                     framer.reset();
                     Self::restart(&mut stream, &mut framer, domain).await?;
-                    let _ = Self::next_stanza(&mut stream, &mut framer).await?;
+                    let post_feats = Self::next_stanza(&mut stream, &mut framer).await?;
+                    if post_feats.name == "error" && post_feats.ns == NS_STREAM {
+                        return Err(XmppError::Stream("server returned stream error".into()));
+                    }
                 }
                 Ok(Self {
                     domain: domain.to_string(),
@@ -307,8 +341,9 @@ impl BareStream {
     }
 
     async fn restart(stream: &mut RegStream, framer: &mut StreamFramer, domain: &str) -> Result<()> {
+        let escaped_domain = quick_xml::escape::escape(domain);
         let open = format!(
-            "<?xml version='1.0'?><stream:stream to='{domain}' xmlns='{NS_CLIENT}' xmlns:stream='{NS_STREAM}' version='1.0'>"
+            "<?xml version='1.0'?><stream:stream to='{escaped_domain}' xmlns='{NS_CLIENT}' xmlns:stream='{NS_STREAM}' version='1.0'>"
         );
         stream.write_all(open.as_bytes()).await?;
         stream.flush().await?;
@@ -317,7 +352,9 @@ impl BareStream {
                 return Ok(());
             }
             let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).await?;
+            let n = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, stream.read(&mut buf))
+                .await
+                .map_err(|_| XmppError::Timeout)??;
             if n == 0 {
                 return Err(XmppError::Disconnected);
             }
@@ -335,7 +372,9 @@ impl BareStream {
                 }
             }
             let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).await?;
+            let n = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, stream.read(&mut buf))
+                .await
+                .map_err(|_| XmppError::Timeout)??;
             if n == 0 {
                 return Err(XmppError::Disconnected);
             }

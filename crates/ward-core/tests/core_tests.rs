@@ -999,3 +999,205 @@ async fn saved_messages_never_request_and_disco_caps_hash_matches() {
     assert!(info.features.contains(ward_xmpp::NS_DISCO_INFO));
     assert!(info.features.contains(ward_xmpp::NS_CAPS));
 }
+
+#[tokio::test]
+async fn matrix_backend_routing_and_fail_closed_e2ee() {
+    let tmp = TempDirGuard::new("matrix-core");
+    let core = Core::new_in_memory(tmp.paths()).unwrap();
+
+    // Concurrent XMPP + Matrix accounts
+    let xmpp_acc = core
+        .accounts
+        .add("alice@example.org", None, "none", None)
+        .await
+        .unwrap();
+    let mx_acc = core
+        .accounts
+        .add_matrix(
+            "@alice:matrix.org",
+            "https://matrix-client.matrix.org",
+            "DEV1",
+            None,
+            "none",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(xmpp_acc.row.protocol, ward_core::Protocol::Xmpp);
+    assert_eq!(mx_acc.row.protocol, ward_core::Protocol::Matrix);
+    assert_eq!(
+        core.accounts.find("@alice:matrix.org").unwrap().row.id,
+        mx_acc.row.id
+    );
+
+    // Connect Matrix backend (registers AccountBackend::Matrix in SessionRegistry)
+    core.connect_account(mx_acc.row.id).await.unwrap();
+    let backend = core.backends.get(mx_acc.row.id).unwrap();
+    assert_eq!(backend.protocol(), ward_core::Protocol::Matrix);
+    assert!(backend.online());
+
+    // Create Matrix room and enable encryption (permanent, irreversible)
+    let room = core
+        .chats
+        .get_or_create(
+            mx_acc.row.id,
+            "!secroom:matrix.org",
+            "groupchat",
+            "Secret Matrix Room",
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    let mx = core.backends.get_matrix(mx_acc.row.id).unwrap();
+    mx.enable_room_encryption("!secroom:matrix.org").await.unwrap();
+
+    let room = core.chats.get(room.row.id).unwrap();
+    assert!(core.e2e.is_matrix_encrypted_room(&room));
+    assert_eq!(core.e2e.policy(&room), "always");
+    assert_eq!(core.e2e.method(&room), "matrix_e2ee");
+    assert_eq!(core.e2e.effective_protocol(&room), "matrix_e2ee");
+
+    // Fail-closed: cannot downgrade encrypted Matrix room to plain/off
+    assert!(core.chats.set_encryption(room.row.id, "plain").await.is_err());
+    assert!(core.chats.set_encryption(room.row.id, "off").await.is_err());
+
+    // Fail-closed: sending to encrypted Matrix room without crypto account MUST error, never send plaintext
+    let err = core
+        .messaging
+        .send_text(&room, "secret", None, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ward_core::CoreError::EncryptionBlocked(_)),
+        "expected EncryptionBlocked, got {err:?}"
+    );
+
+    // ResyncReport works across connected accounts
+    let report = core.resync_history(None).await;
+    assert!(report.errors.is_empty());
+
+    // Diagnostics includes Matrix section
+    let diag = core
+        .e2e
+        .diagnostics_report(mx_acc.row.id, "@alice:matrix.org", None)
+        .await;
+    assert!(diag.contains("[Matrix E2EE (Olm v3 / Megolm v1)]"));
+    assert!(diag.contains("DEV1"));
+
+    // Verify CryptoStore SQLite persistence round-trip via ward_matrix::crypto::store::CryptoStore
+    use ward_matrix::crypto::store::{
+        CryptoStore, StoredBackupInfo, StoredCrossSigning, StoredDevice, StoredRoomEncryption,
+        TrustLevel,
+    };
+    let store = mx.crypto_store().unwrap();
+    store.save_olm_account("olm-pickle-v1").unwrap();
+    assert_eq!(store.load_olm_account().unwrap().as_deref(), Some("olm-pickle-v1"));
+
+    store
+        .save_device(&StoredDevice {
+            user_id: "@bob:matrix.org".into(),
+            device_id: "BOB1".into(),
+            display_name: "Bob".into(),
+            curve25519_key: "ck".into(),
+            ed25519_key: "ek".into(),
+            trust: TrustLevel::Verified,
+            algorithms: vec!["m.megolm.v1.aes-sha2".into()],
+            signatures_json: "{}".into(),
+            deleted: false,
+        })
+        .unwrap();
+    assert_eq!(store.list_user_devices("@bob:matrix.org").unwrap().len(), 1);
+
+    store
+        .save_cross_signing(&StoredCrossSigning {
+            master_public: Some("msk_pub".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        store.load_cross_signing().unwrap().master_public.as_deref(),
+        Some("msk_pub")
+    );
+
+    store
+        .save_backup_info(&StoredBackupInfo {
+            version: "3".into(),
+            decryption_key_b64: "AAAA".into(),
+            ssss_default_key_id: "ssss1".into(),
+        })
+        .unwrap();
+    assert_eq!(store.load_backup_info().unwrap().version, "3");
+
+    // Fail-closed: CryptoStore::set_room_encryption cannot downgrade an encrypted room
+    store
+        .set_room_encryption(
+            "!secroom:matrix.org",
+            &StoredRoomEncryption {
+                encrypted: false,
+                algorithm: String::new(),
+                rotation_ms: 0,
+                rotation_msgs: 0,
+            },
+        )
+        .unwrap();
+    assert!(store.get_room_encryption("!secroom:matrix.org").unwrap().encrypted);
+}
+
+#[tokio::test]
+async fn matrix_qr_and_xmpp_crypto_isolation() {
+    use ward_core::{Core, qr};
+    use ward_storage::WardPaths;
+    use ward_storage::models::Protocol;
+
+    assert_eq!(
+        qr::share_account_uri(Protocol::Matrix, "@alice:matrix.org"),
+        "https://matrix.to/#/@alice:matrix.org"
+    );
+    assert_eq!(
+        qr::share_account_uri(Protocol::Xmpp, "alice@example.org/Phone"),
+        "xmpp:alice@example.org"
+    );
+
+    let paths = WardPaths::resolve(Some("test_qr_isolation"));
+    let core = Core::new_in_memory(paths).unwrap();
+    let mx_acc = core
+        .accounts
+        .add_matrix("@alice:matrix.org", "https://matrix.org", "DEV1", None, "never", None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        core.share_account_uri(mx_acc.row.id).as_deref(),
+        Some("https://matrix.to/#/@alice:matrix.org")
+    );
+
+    // Matrix accounts must never trigger XMPP PQ/OMEMO keypair initialization or xmpp: URIs
+    assert!(
+        core.pq
+            .ensure_ready(mx_acc.row.id, "@alice:matrix.org", None, false)
+            .await
+            .is_err()
+    );
+    assert!(
+        core.omemo
+            .ensure_manager(mx_acc.row.id, "@alice:matrix.org")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        core.pq
+            .verification_uri(mx_acc.row.id, "@alice:matrix.org")
+            .await
+            .unwrap(),
+        "https://matrix.to/#/@alice:matrix.org"
+    );
+    assert_eq!(
+        core.omemo
+            .verification_uri(mx_acc.row.id, "@alice:matrix.org")
+            .await
+            .unwrap(),
+        "https://matrix.to/#/@alice:matrix.org"
+    );
+    assert!(core.pq.own_device_id(mx_acc.row.id).is_none());
+}

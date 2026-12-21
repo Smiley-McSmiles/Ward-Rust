@@ -281,3 +281,18 @@ fn plain_and_html_export() {
     let p = preview_text("A ||secret|| message", true, 50, None, false);
     assert_eq!(p, format!("A {SPOILER_MASK} message"));
 }
+
+#[test]
+fn matrix_uri_safe_href_and_autolink() {
+    assert_eq!(
+        safe_href("matrix:r/fedora:fedoraproject.org"),
+        "matrix:r/fedora:fedoraproject.org"
+    );
+    let doc = parse(
+        "Join matrix:r/fedora:fedoraproject.org or [dm](matrix:u/alice:matrix.org)",
+        true,
+    );
+    let found = links(&doc);
+    assert!(found.contains(&"matrix:r/fedora:fedoraproject.org".to_string()));
+    assert!(found.contains(&"matrix:u/alice:matrix.org".to_string()));
+}

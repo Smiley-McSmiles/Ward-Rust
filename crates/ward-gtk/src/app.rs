@@ -1,4 +1,4 @@
-//! `adw::Application` lifecycle, single-instance command-line activation, `xmpp:` URI handling,
+//! `adw::Application` lifecycle, single-instance command-line activation, `xmpp:` / `matrix:` URI handling,
 //! desktop notifications + sounds, Unity launcher badge, tray integration, and clean shutdown.
 
 use std::cell::{Cell, RefCell};
@@ -11,7 +11,8 @@ use gtk4 as gtk;
 use gtk::{gio, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
-use ward_core::{APP_ID, APP_NAME, AccountState, Core, CoreEvent, Notification, WardPaths};
+use ward_core::{APP_ID, APP_NAME, AccountState, Core, CoreEvent, Notification, Protocol, WardPaths};
+use ward_matrix::discovery::{MatrixTarget, MatrixUri};
 use ward_storage::util::bare_jid;
 use ward_xmpp::uri as xmpp_uri;
 
@@ -24,6 +25,7 @@ use crate::prefs;
 use crate::runtime::{self, AsyncRuntime};
 use crate::style;
 use crate::tray::{TrayAction, TrayHandle};
+use crate::widgets;
 use crate::window::MainWindow;
 
 pub struct WardApp {
@@ -380,6 +382,9 @@ impl WardApp {
         match ev {
             CoreEvent::NotificationShown(note) => self.show_desktop_notification(note),
             CoreEvent::NotificationWithdrawn(nid) => self.app.withdraw_notification(nid),
+            CoreEvent::MatrixVerificationUpdated(vev) if vev.phase == "INCOMING_REQUEST" => {
+                crate::matrix_verify::show_incoming_verify_dialog(&self.ctx, vev.clone());
+            }
             CoreEvent::UnreadChanged
             | CoreEvent::ChatUpdated(_)
             | CoreEvent::AccountStateChanged { .. }
@@ -488,7 +493,13 @@ impl WardApp {
                             serde_json::Value::String(show_s.clone()),
                         )
                         .await;
-                    if let Some(sess) = core.sessions.get(acc.row.id)
+                    if let Some(mx) = core.backends.get_matrix(acc.row.id) {
+                        if mx.online() {
+                            let _ = mx.set_presence(&show_s, &acc.status).await;
+                        } else {
+                            let _ = core.connect_account(acc.row.id).await;
+                        }
+                    } else if let Some(sess) = core.sessions.get(acc.row.id)
                         && sess.online()
                     {
                         let _ = sess.send_presence(&show_s, &acc.status, None, None, &[]);
@@ -688,15 +699,138 @@ impl WardApp {
         prefs::show_preferences(Arc::clone(&self.ctx), page);
     }
 
+    fn open_matrix_uri(self: &Rc<Self>, text: &str) {
+        let Ok(parsed) = MatrixUri::parse(text) else {
+            self.ctx.toast("Invalid Matrix link");
+            return;
+        };
+        if self.window.borrow().is_none() {
+            self.on_activate();
+        }
+        if !self.core_started.get() {
+            *self.pending_uri.borrow_mut() = text.to_string();
+            return;
+        }
+        let accounts: Vec<_> = self
+            .ctx
+            .core
+            .accounts
+            .list()
+            .into_iter()
+            .filter(|a| a.row.enabled && a.row.protocol == Protocol::Matrix)
+            .collect();
+        if accounts.is_empty() {
+            self.ctx.toast("Sign in to a Matrix account first");
+            return;
+        }
+        let acc = accounts
+            .iter()
+            .find(|a| {
+                self.ctx
+                    .core
+                    .backends
+                    .get_matrix(a.row.id)
+                    .is_some_and(|m| m.online())
+            })
+            .cloned()
+            .unwrap_or_else(|| accounts[0].clone());
+        let aid = acc.row.id;
+        let own_jid = acc.row.jid.clone();
+        let via = parsed.via;
+
+        match parsed.target {
+            MatrixTarget::User(user_id) => {
+                let ctx_c = Arc::clone(&self.ctx);
+                let core = Arc::clone(&self.ctx.core);
+                self.ctx.spawn_bg(
+                    async move {
+                        let mx = core
+                            .backends
+                            .get_matrix(aid)
+                            .filter(|m| m.online())
+                            .ok_or_else(|| {
+                                ward_core::CoreError::NotConnected(
+                                    "Matrix account is offline".into(),
+                                )
+                            })?;
+                        let client = mx.require_client()?;
+                        let own_uid = mx.own_user_id().unwrap_or(own_jid);
+                        let room_id = ward_matrix::rooms::create_dm(
+                            &client.http,
+                            &own_uid,
+                            &user_id,
+                            true,
+                        )
+                        .await?;
+                        let chat = mx.hydrate_room(&room_id).await?;
+                        Ok::<i64, ward_core::CoreError>(chat.row.id)
+                    },
+                    move |res| match res {
+                        Ok(cid) => ctx_c.open_chat(cid, None),
+                        Err(e) => ctx_c.toast(&e.to_string()),
+                    },
+                );
+            }
+            MatrixTarget::RoomId(room)
+            | MatrixTarget::RoomAlias(room)
+            | MatrixTarget::Event { room, .. } => {
+                if let Some(existing) = self.ctx.core.chats.find_matrix_room(aid, &room) {
+                    self.ctx.open_chat(existing.row.id, None);
+                    return;
+                }
+                let ctx_c = Arc::clone(&self.ctx);
+                let core = Arc::clone(&self.ctx.core);
+                self.ctx.spawn_bg(
+                    async move {
+                        let mx = core
+                            .backends
+                            .get_matrix(aid)
+                            .filter(|m| m.online())
+                            .ok_or_else(|| {
+                                ward_core::CoreError::NotConnected(
+                                    "Matrix account is offline".into(),
+                                )
+                            })?;
+                        let (_rid, chat) = mx.join_room_with_via(&room, &via).await?;
+                        Ok::<i64, ward_core::CoreError>(chat.row.id)
+                    },
+                    move |res| match res {
+                        Ok(cid) => ctx_c.open_chat(cid, None),
+                        Err(e) => ctx_c.toast(&e.to_string()),
+                    },
+                );
+            }
+        }
+    }
+
     fn open_uri(self: &Rc<Self>, raw: &str) {
         let mut text = raw.trim().to_string();
-        if !text.to_lowercase().starts_with("xmpp:")
+        let low = text.to_ascii_lowercase();
+        if low.starts_with("matrix:")
+            || low.starts_with("https://matrix.to/#/")
+            || low.starts_with("http://matrix.to/#/")
+        {
+            self.open_matrix_uri(&text);
+            return;
+        }
+        if !low.starts_with("xmpp:")
             && let Some((_, after)) = text.split_once("#xmpp:")
         {
             text = format!("xmpp:{after}");
         }
         let Some(u) = xmpp_uri::parse_xmpp(&text) else {
-            tracing::info!("not an xmpp: link: {text}");
+            if low.starts_with("http://")
+                || low.starts_with("https://")
+                || low.starts_with("mailto:")
+            {
+                let win = self.ctx.window();
+                widgets::open_uri(
+                    win.as_ref().map(|w| w.upcast_ref::<gtk::Window>()),
+                    &text,
+                );
+            } else {
+                tracing::info!("ignoring unrecognized link: {text}");
+            }
             return;
         };
         if self.window.borrow().is_none() {
@@ -713,7 +847,7 @@ impl WardApp {
             .accounts
             .list()
             .into_iter()
-            .filter(|a| a.row.enabled)
+            .filter(|a| a.row.enabled && a.row.protocol == Protocol::Xmpp)
             .collect();
         if u.is_account_invite() || accounts.is_empty() {
             if let Some(mw) = self.window.borrow().as_ref() {

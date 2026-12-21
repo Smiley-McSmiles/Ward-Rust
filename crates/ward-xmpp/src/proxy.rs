@@ -7,6 +7,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::uri::pct_decode;
 use crate::{Result, XmppError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,24 +85,6 @@ impl ProxyConfig {
     }
 }
 
-fn pct_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len()
-            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
-                && let Ok(val) = u8::from_str_radix(hex_str, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn split_host_port(hostport: &str, default_port: u16) -> Result<(String, u16)> {
     if let Some(stripped) = hostport.strip_prefix('[')
         && let Some((h, rest)) = stripped.split_once(']') {
@@ -175,7 +158,12 @@ pub fn encode_http_connect(host: &str, port: u16, proxy: &ProxyConfig) -> Result
             "invalid proxy target host",
         )));
     }
-    let mut req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+    let authority = if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     if !proxy.user.is_empty() {
         let creds = format!("{}:{}", proxy.user, proxy.password);
         let b64 = BASE64.encode(creds.as_bytes());

@@ -995,6 +995,12 @@ async fn negotiate_candidate(
                                 }
                                 sm_state = next_sm;
                                 resumed = true;
+                                if bound_jid.is_bare()
+                                    && let Some(res) = config.resource.as_deref().filter(|r| !r.is_empty())
+                                    && let Ok(full) = bound_jid.with_resource(res)
+                                {
+                                    bound_jid = full;
+                                }
                             }
                             Some(SmPacket::Failed { .. }) => {
                                 // Fall through to fresh resource bind
@@ -1295,9 +1301,10 @@ async fn run_stream_loop(
     let mut read_buf = [0u8; 8192];
     let mut disconnect_reason = "disconnected".to_string();
 
+    // Early stanzas arrived before XEP-0198 <enabled/>, so they MUST NOT increment SM inbound_count.
     for el in early_stanzas {
         if let Err(reason) =
-            handle_incoming_stanza(el, &mut transport, &event_tx, &sm_state, &mut pending_iqs).await
+            handle_incoming_stanza(el, &mut transport, &event_tx, &sm_state, &mut pending_iqs, false).await
         {
             disconnect_reason = reason;
             break;
@@ -1329,16 +1336,23 @@ async fn run_stream_loop(
                         loop {
                             match framer.next_frame() {
                                 Ok(Some(StreamFrame::Stanza(el))) => {
-                                    if let Some(ref ping_id) = awaiting_ping_id
-                                        && el.name == "iq" && el.attr("id") == Some(ping_id.as_str()) {
-                                            awaiting_ping_id = None;
+                                    let is_keepalive_pong = awaiting_ping_id
+                                        .as_deref()
+                                        .is_some_and(|pid| el.name == "iq" && el.attr("id") == Some(pid));
+                                    if is_keepalive_pong {
+                                        awaiting_ping_id = None;
+                                        if matches!(el.ns.as_str(), "" | NS_CLIENT) {
+                                            sm_state.write().await.record_inbound();
                                         }
+                                        continue;
+                                    }
                                     if let Err(reason) = handle_incoming_stanza(
                                         el,
                                         &mut transport,
                                         &event_tx,
                                         &sm_state,
                                         &mut pending_iqs,
+                                        true,
                                     ).await {
                                         disconnect_reason = reason;
                                         stream_dead = true;
@@ -1465,8 +1479,8 @@ async fn send_tracked_stanza(
             .await;
         let mut sm = sm_state.write().await;
         if sm.enabled {
-            request_ack = elem.name == "message";
             sm.record_outbound(elem.clone());
+            request_ack = elem.name == "message" || sm.unacked.len() >= 10;
         }
     }
     write_stanza(transport, &elem).await?;
@@ -1482,6 +1496,7 @@ async fn handle_incoming_stanza(
     event_tx: &mpsc::Sender<StreamEvent>,
     sm_state: &Arc<RwLock<SmState>>,
     pending_iqs: &mut HashMap<String, oneshot::Sender<Result<Element>>>,
+    count_for_sm: bool,
 ) -> std::result::Result<(), String> {
     if el.ns == NS_STREAM && el.name == "error" {
         return Err(extract_stream_error(&el));
@@ -1519,7 +1534,9 @@ async fn handle_incoming_stanza(
     if matches!(el.name.as_str(), "message" | "presence" | "iq")
         && (el.ns.is_empty() || el.ns == NS_CLIENT)
     {
-        sm_state.write().await.record_inbound();
+        if count_for_sm {
+            sm_state.write().await.record_inbound();
+        }
         let _ = event_tx
             .send(StreamEvent::Xml {
                 incoming: true,

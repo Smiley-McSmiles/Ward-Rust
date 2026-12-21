@@ -12,7 +12,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 use serde_json::Value;
 use ward_core::models::show_order;
-use ward_core::{AccountRuntime, AccountState, ChatRuntime, ContactRuntime, CoreEvent};
+use ward_core::{AccountRuntime, AccountState, ChatRuntime, ContactRuntime, CoreEvent, Protocol};
 
 use crate::chatrow::{ChatRow, ContactRow};
 use crate::context::AppContext;
@@ -23,7 +23,7 @@ const FILTERS: &[(&str, &str)] = &[
     ("all", "All"),
     ("unread", "Unread"),
     ("people", "People"),
-    ("groups", "Groups"),
+    ("groups", "Groups & Spaces"),
 ];
 
 const SHOWS: &[(&str, &str, &str)] = &[
@@ -60,10 +60,16 @@ pub struct Sidebar {
     // Chats list
     search: gtk::SearchEntry,
     chat_filter: Rc<RefCell<String>>,
+    chat_sort: Rc<RefCell<String>>,
+    space_filter: Rc<RefCell<Option<(i64, String)>>>,
+    space_chips_scroll: gtk::ScrolledWindow,
+    space_chips_box: gtk::Box,
     account_filter: Rc<RefCell<String>>,
     show_archived: Rc<Cell<bool>>,
     requests_button: gtk::Button,
     requests_label: gtk::Label,
+    unverified_login_box: gtk::Box,
+    invite_cards_box: gtk::Box,
     chat_store: gio::ListStore,
     chat_selection: gtk::SingleSelection,
     chat_list: gtk::ListView,
@@ -89,10 +95,11 @@ fn build_main_menu(devtools: bool) -> gio::Menu {
     main_menu.append_section(None, &sec1);
 
     let tools = gio::Menu::new();
+    tools.append(Some("Sync all chats"), Some("win.sync-all"));
     tools.append(Some("Server administration"), Some("win.admin"));
     if devtools {
-        tools.append(Some("XML console"), Some("win.xml-console"));
-        tools.append(Some("Service discovery"), Some("win.disco"));
+        tools.append(Some("Protocol console"), Some("win.xml-console"));
+        tools.append(Some("Server discovery"), Some("win.disco"));
     }
     main_menu.append_section(None, &tools);
 
@@ -176,11 +183,26 @@ impl Sidebar {
 
         // Build chats tab
         let chat_filter_str = ctx.core.settings.get_str("ui.chat_filter");
-        let chat_filter = Rc::new(RefCell::new(if chat_filter_str.is_empty() {
-            "all".to_string()
-        } else {
-            chat_filter_str
-        }));
+        let chat_filter = Rc::new(RefCell::new(
+            if chat_filter_str.is_empty() || chat_filter_str == "spaces" {
+                "all".to_string()
+            } else {
+                chat_filter_str
+            },
+        ));
+        let chat_sort = Rc::new(RefCell::new("activity".to_string()));
+        let space_filter: Rc<RefCell<Option<(i64, String)>>> = Rc::new(RefCell::new(None));
+        let space_chips_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        space_chips_box.add_css_class("filter-chips");
+        space_chips_box.set_margin_start(8);
+        space_chips_box.set_margin_end(8);
+        let space_chips_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .visible(false)
+            .margin_bottom(4)
+            .child(&space_chips_box)
+            .build();
         let account_filter = Rc::new(RefCell::new(ctx.core.settings.get_str("ui.account_filter")));
         let show_archived = Rc::new(Cell::new(false));
         let current_chat_id = Rc::new(Cell::new(None));
@@ -190,11 +212,20 @@ impl Sidebar {
 
         let search = gtk::SearchEntry::builder()
             .placeholder_text("Search chats")
-            .margin_start(8)
-            .margin_end(8)
-            .margin_top(6)
-            .margin_bottom(4)
+            .hexpand(true)
             .build();
+
+        let unverified_login_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        unverified_login_box.set_margin_start(6);
+        unverified_login_box.set_margin_end(6);
+        unverified_login_box.set_margin_bottom(4);
+        unverified_login_box.set_visible(false);
+
+        let invite_cards_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        invite_cards_box.set_margin_start(6);
+        invite_cards_box.set_margin_end(6);
+        invite_cards_box.set_margin_bottom(4);
+        invite_cards_box.set_visible(false);
 
         let requests_button = gtk::Button::builder()
             .visible(false)
@@ -266,10 +297,16 @@ impl Sidebar {
             stack,
             search,
             chat_filter,
+            chat_sort,
+            space_filter,
+            space_chips_scroll,
+            space_chips_box,
             account_filter,
             show_archived,
             requests_button,
             requests_label,
+            unverified_login_box,
+            invite_cards_box,
             chat_store,
             chat_selection,
             chat_list,
@@ -314,7 +351,29 @@ impl Sidebar {
 
     fn setup_chats_tab(&self, factory: &gtk::SignalListItemFactory) {
         let box_ = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        box_.append(&self.search);
+        let search_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        search_row.set_margin_start(8);
+        search_row.set_margin_end(8);
+        search_row.set_margin_top(6);
+        search_row.set_margin_bottom(4);
+        search_row.append(&self.search);
+
+        let sort_dd = gtk::DropDown::from_strings(&["Activity", "A–Z", "Unread"]);
+        sort_dd.set_tooltip_text(Some("Sort rooms"));
+        {
+            let s = self.clone();
+            sort_dd.connect_selected_notify(move |dd| {
+                let mode = match dd.selected() {
+                    1 => "alpha",
+                    2 => "unread",
+                    _ => "activity",
+                };
+                *s.chat_sort.borrow_mut() = mode.to_string();
+                s.rebuild_chats();
+            });
+        }
+        search_row.append(&sort_dd);
+        box_.append(&search_row);
 
         let chips = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         chips.add_css_class("filter-chips");
@@ -362,7 +421,10 @@ impl Sidebar {
         });
         chips.append(&archive_btn);
         box_.append(&chips);
+        box_.append(&self.space_chips_scroll);
         box_.append(&self.requests_button);
+        box_.append(&self.unverified_login_box);
+        box_.append(&self.invite_cards_box);
         box_.append(&self.chats_stack);
 
         let page = self.stack.add_titled_with_icon(&box_, Some("chats"), "Chats", "ward-chat-symbolic");
@@ -449,6 +511,7 @@ impl Sidebar {
 
         let m1 = Rc::clone(&map);
         let nk = Rc::clone(&next_key);
+        let s_menu = self.clone();
         factory.connect_setup(move |_, obj| {
             if let Some(li) = obj.downcast_ref::<gtk::ListItem>() {
                 let row = ContactRow::new();
@@ -457,6 +520,17 @@ impl Sidebar {
                 unsafe {
                     li.set_data("ward_crow_id", id);
                 }
+                let click = gtk::GestureClick::builder().button(3).build();
+                let s2 = s_menu.clone();
+                let r2 = row.clone();
+                click.connect_released(move |g, _, _, _| {
+                    g.set_state(gtk::EventSequenceState::Claimed);
+                    if let Some(c) = r2.contact() {
+                        let w = r2.widget().clone().upcast::<gtk::Widget>();
+                        s2.show_contact_menu(&w, c);
+                    }
+                });
+                row.widget().add_controller(click);
                 m1.borrow_mut().insert(id, row.clone());
                 li.set_child(Some(row.widget()));
             }
@@ -470,6 +544,16 @@ impl Sidebar {
                 && let Some(row) = m2.borrow().get(&id).cloned()
             {
                 row.bind(&item.get());
+            }
+        });
+
+        let m2b = Rc::clone(&map);
+        factory.connect_unbind(move |_, obj| {
+            if let Some(li) = obj.downcast_ref::<gtk::ListItem>()
+                && let Some(id) = unsafe { li.data::<u64>("ward_crow_id").map(|p| *p.as_ref()) }
+                && let Some(row) = m2b.borrow().get(&id).cloned()
+            {
+                row.unbind();
             }
         });
 
@@ -617,6 +701,7 @@ impl Sidebar {
 
     pub fn refresh_all(&self) {
         self.update_account_header();
+        self.update_unverified_login_cards();
         self.update_requests();
         self.rebuild_chats();
         self.rebuild_contacts();
@@ -628,7 +713,11 @@ impl Sidebar {
             | CoreEvent::AccountRemoved(_)
             | CoreEvent::AccountStateChanged { .. } => {
                 self.update_account_header();
+                self.update_unverified_login_cards();
                 self.rebuild_chats();
+            }
+            CoreEvent::MatrixUnverifiedLoginChanged { .. } => {
+                self.update_unverified_login_cards();
             }
             CoreEvent::ChatUpdated(_)
             | CoreEvent::ChatRemoved(_)
@@ -704,6 +793,143 @@ impl Sidebar {
         let cur_id = self.current_chat_id.get();
 
         let mut chats = self.ctx.core.chats.list();
+        let spaces_list: Vec<(i64, String, String)> = if filter == "groups" {
+            let acc_ids: Vec<i64> = self
+                .ctx
+                .core
+                .accounts
+                .list()
+                .into_iter()
+                .filter(|a| {
+                    a.row.protocol == Protocol::Matrix
+                        && (acc_filter.is_empty() || a.row.id.to_string() == acc_filter)
+                })
+                .map(|a| a.row.id)
+                .collect();
+            let mut out = self
+                .ctx
+                .core
+                .db
+                .with_db(|db| {
+                    let mut list = Vec::new();
+                    for aid in acc_ids {
+                        if let Ok(rooms) = db.list_matrix_rooms(aid) {
+                            for r in rooms {
+                                if r.room_type == "m.space" {
+                                    list.push((aid, r.room_id, r.canonical_alias));
+                                }
+                            }
+                        }
+                    }
+                    Ok(list)
+                })
+                .unwrap_or_default();
+            for (aid, rid, alias) in &mut out {
+                if let Some(c) = chats
+                    .iter()
+                    .find(|c| c.row.account_id == *aid && c.row.jid == *rid)
+                    && !c.row.name.is_empty()
+                {
+                    *alias = c.row.name.clone();
+                } else if alias.is_empty() {
+                    *alias = rid.clone();
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        // Rebuild Matrix Space sub-filter chips when `Groups & Spaces` is active.
+        while let Some(child) = self.space_chips_box.first_child() {
+            self.space_chips_box.remove(&child);
+        }
+        if filter == "groups" && !spaces_list.is_empty() {
+            let cur_space = self.space_filter.borrow().clone();
+            if let Some(ref cs) = cur_space
+                && !spaces_list.iter().any(|(a, r, _)| (*a, r.clone()) == *cs)
+            {
+                *self.space_filter.borrow_mut() = None;
+            }
+            let cur_space = self.space_filter.borrow().clone();
+            let all_btn = gtk::ToggleButton::builder()
+                .label("All Spaces")
+                .active(cur_space.is_none())
+                .build();
+            {
+                let s = self.clone();
+                all_btn.connect_toggled(move |b| {
+                    if b.is_active() && s.space_filter.borrow().is_some() {
+                        *s.space_filter.borrow_mut() = None;
+                        s.rebuild_chats();
+                    }
+                });
+            }
+            self.space_chips_box.append(&all_btn);
+            for (aid, rid, name) in &spaces_list {
+                let is_active = cur_space.as_ref() == Some(&(*aid, rid.clone()));
+                let btn = gtk::ToggleButton::builder()
+                    .label(name)
+                    .active(is_active)
+                    .group(&all_btn)
+                    .build();
+                let s = self.clone();
+                let a_c = *aid;
+                let r_c = rid.clone();
+                btn.connect_toggled(move |b| {
+                    if b.is_active() {
+                        let target = Some((a_c, r_c.clone()));
+                        if *s.space_filter.borrow() != target {
+                            *s.space_filter.borrow_mut() = target;
+                            s.rebuild_chats();
+                        }
+                    }
+                });
+                self.space_chips_box.append(&btn);
+            }
+            if let Some((sp_aid, sp_rid)) = cur_space {
+                let home_btn = gtk::Button::builder()
+                    .icon_name("go-home-symbolic")
+                    .tooltip_text("Space Home & Sub-Spaces…")
+                    .build();
+                home_btn.add_css_class("flat");
+                let ctx_sh = Arc::clone(&self.ctx);
+                home_btn.connect_clicked(move |_| {
+                    crate::dialogs::show_space_home_dialog(
+                        Arc::clone(&ctx_sh),
+                        sp_aid,
+                        sp_rid.clone(),
+                    );
+                });
+                self.space_chips_box.append(&home_btn);
+            }
+            self.space_chips_scroll.set_visible(true);
+        } else {
+            self.space_chips_scroll.set_visible(false);
+        }
+
+        let space_allowed_rooms: Option<(i64, std::collections::HashSet<String>)> =
+            if filter == "groups"
+                && let Some((sp_aid, sp_id)) = self.space_filter.borrow().clone()
+            {
+                let mut set = self
+                    .ctx
+                    .core
+                    .db
+                    .with_db(|db| {
+                        let children = db.list_matrix_space_children(sp_aid, &sp_id)?;
+                        Ok(children
+                            .into_iter()
+                            .map(|c| c.child_room_id)
+                            .collect::<std::collections::HashSet<_>>())
+                    })
+                    .unwrap_or_default();
+                set.insert(sp_id);
+                Some((sp_aid, set))
+            } else {
+                None
+            };
+
         chats.retain(|c| {
             if !c.row.open || c.row.is_request || c.row.archived != archived {
                 return false;
@@ -718,12 +944,17 @@ impl Sidebar {
                     }
                 }
                 "people" => {
-                    if c.is_group() {
+                    if c.is_group() && c.row.chat_type != "dm" {
                         return false;
                     }
                 }
                 "groups" => {
-                    if !c.is_group() {
+                    if !c.is_group() || c.row.chat_type == "dm" {
+                        return false;
+                    }
+                    if let Some((sp_aid, ref allowed)) = space_allowed_rooms
+                        && (c.row.account_id != sp_aid || !allowed.contains(&c.row.jid))
+                    {
                         return false;
                     }
                 }
@@ -739,12 +970,32 @@ impl Sidebar {
             true
         });
 
+        let sort_mode = self.chat_sort.borrow().clone();
         chats.sort_by(|a, b| {
-            b.row
-                .pinned
-                .cmp(&a.row.pinned)
-                .then_with(|| b.row.last_activity.cmp(&a.row.last_activity))
-                .then_with(|| a.row.id.cmp(&b.row.id))
+            let pin_cmp = b.row.pinned.cmp(&a.row.pinned);
+            if pin_cmp != std::cmp::Ordering::Equal {
+                return pin_cmp;
+            }
+            match sort_mode.as_str() {
+                "alpha" => a
+                    .row
+                    .name
+                    .to_lowercase()
+                    .cmp(&b.row.name.to_lowercase())
+                    .then_with(|| a.row.id.cmp(&b.row.id)),
+                "unread" => {
+                    let a_u = a.row.unread > 0 || a.row.mentions > 0;
+                    let b_u = b.row.unread > 0 || b.row.mentions > 0;
+                    b_u.cmp(&a_u)
+                        .then_with(|| b.row.last_activity.cmp(&a.row.last_activity))
+                        .then_with(|| a.row.id.cmp(&b.row.id))
+                }
+                _ => b
+                    .row
+                    .last_activity
+                    .cmp(&a.row.last_activity)
+                    .then_with(|| a.row.id.cmp(&b.row.id)),
+            }
         });
 
         let old_len = self.chat_store.n_items();
@@ -820,13 +1071,437 @@ impl Sidebar {
     }
 
     fn update_requests(&self) {
-        let n = self.ctx.core.requests.list().len();
+        let reqs = self.ctx.core.requests.list();
+        let n = reqs.len();
         self.requests_button.set_visible(n > 0);
         if n == 1 {
             self.requests_label.set_text("1 request");
         } else {
             self.requests_label.set_text(&format!("{n} requests"));
         }
+
+        while let Some(child) = self.invite_cards_box.first_child() {
+            self.invite_cards_box.remove(&child);
+        }
+        let mut matrix_cards = 0usize;
+        for req in reqs {
+            let is_mx = self
+                .ctx
+                .core
+                .accounts
+                .get(req.account_id)
+                .is_some_and(|a| a.is_matrix());
+            if !is_mx {
+                continue;
+            }
+            matrix_cards += 1;
+            let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            card.add_css_class("card");
+            card.set_margin_top(2);
+            card.set_margin_bottom(2);
+
+            let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            top.set_margin_top(6);
+            top.set_margin_start(8);
+            top.set_margin_end(8);
+            let chat_opt = self.ctx.core.chats.get(req.chat_id);
+            let room_name = chat_opt
+                .as_ref()
+                .map(|c| c.row.name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| req.jid.clone());
+            let title_lbl = gtk::Label::new(Some(&room_name));
+            title_lbl.add_css_class("heading");
+            title_lbl.set_xalign(0.0);
+            title_lbl.set_hexpand(true);
+            title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            top.append(&title_lbl);
+
+            let encrypted = !req.encryption.is_empty() && req.encryption != "off";
+            if encrypted {
+                let lock = gtk::Image::from_icon_name("channel-secure-symbolic");
+                lock.set_tooltip_text(Some("Encrypted room"));
+                top.append(&lock);
+            }
+            card.append(&top);
+
+            if !req.text.is_empty() {
+                let sub = gtk::Label::new(Some(&req.text));
+                sub.add_css_class("dim-label");
+                sub.add_css_class("caption");
+                sub.set_xalign(0.0);
+                sub.set_wrap(true);
+                sub.set_margin_start(8);
+                sub.set_margin_end(8);
+                card.append(&sub);
+            }
+
+            let btns = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            btns.set_margin_start(8);
+            btns.set_margin_end(8);
+            btns.set_margin_bottom(6);
+            let acc_btn = gtk::Button::with_label("Accept");
+            acc_btn.add_css_class("suggested-action");
+            let dec_btn = gtk::Button::with_label("Decline");
+            let ign_btn = gtk::Button::with_label("Decline & Ignore");
+            ign_btn.add_css_class("destructive-action");
+
+            let aid = req.account_id;
+            let room_id = req.jid.clone();
+            let inviter = chat_opt
+                .as_ref()
+                .and_then(|c| c.row.options.get("inviter").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string();
+
+            {
+                let ctx = Arc::clone(&self.ctx);
+                let rid = room_id.clone();
+                acc_btn.connect_clicked(move |_| {
+                    let core = Arc::clone(&ctx.core);
+                    let rid2 = rid.clone();
+                    ctx.spawn_bg_res(
+                        async move {
+                            let mx = core
+                                .backends
+                                .get_matrix(aid)
+                                .filter(|m| m.online())
+                                .ok_or_else(|| {
+                                    ward_core::CoreError::NotConnected("Not connected".into())
+                                })?;
+                            mx.accept_room_invite(&rid2).await?;
+                            Ok(())
+                        },
+                        |_| {},
+                    );
+                });
+            }
+            {
+                let ctx = Arc::clone(&self.ctx);
+                let rid = room_id.clone();
+                dec_btn.connect_clicked(move |_| {
+                    let core = Arc::clone(&ctx.core);
+                    let rid2 = rid.clone();
+                    ctx.spawn_bg_res(
+                        async move {
+                            let mx = core
+                                .backends
+                                .get_matrix(aid)
+                                .filter(|m| m.online())
+                                .ok_or_else(|| {
+                                    ward_core::CoreError::NotConnected("Not connected".into())
+                                })?;
+                            mx.decline_room_invite(&rid2).await
+                        },
+                        |_| {},
+                    );
+                });
+            }
+            {
+                let ctx = Arc::clone(&self.ctx);
+                let rid = room_id.clone();
+                let inv = inviter.clone();
+                ign_btn.connect_clicked(move |_| {
+                    let core = Arc::clone(&ctx.core);
+                    let rid2 = rid.clone();
+                    let inv2 = inv.clone();
+                    ctx.spawn_bg_res(
+                        async move {
+                            let mx = core
+                                .backends
+                                .get_matrix(aid)
+                                .filter(|m| m.online())
+                                .ok_or_else(|| {
+                                    ward_core::CoreError::NotConnected("Not connected".into())
+                                })?;
+                            mx.decline_room_invite(&rid2).await?;
+                            if !inv2.is_empty() {
+                                let mut ignored = mx.get_ignored_users().await.unwrap_or_default();
+                                if !ignored.contains(&inv2) {
+                                    ignored.push(inv2);
+                                    mx.set_ignored_users(&ignored).await?;
+                                }
+                            }
+                            Ok(())
+                        },
+                        |_| {},
+                    );
+                });
+            }
+
+            btns.append(&acc_btn);
+            btns.append(&dec_btn);
+            btns.append(&ign_btn);
+            card.append(&btns);
+            self.invite_cards_box.append(&card);
+        }
+        self.invite_cards_box.set_visible(matrix_cards > 0);
+    }
+
+    fn update_unverified_login_cards(&self) {
+        while let Some(child) = self.unverified_login_box.first_child() {
+            self.unverified_login_box.remove(&child);
+        }
+        let af = self.account_filter.borrow().clone();
+        let mut shown = 0usize;
+        for acc in self.ctx.core.accounts.list() {
+            if !acc.is_matrix() {
+                continue;
+            }
+            if !af.is_empty() && af != acc.row.id.to_string() {
+                continue;
+            }
+            let Some(mx) = self.ctx.core.backends.get_matrix(acc.row.id) else {
+                continue;
+            };
+            let Some(alert) = mx.unverified_login_alert() else {
+                continue;
+            };
+            shown += 1;
+
+            let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            card.add_css_class("card");
+            card.set_margin_top(2);
+            card.set_margin_bottom(2);
+            card.set_margin_start(2);
+            card.set_margin_end(2);
+
+            let inner = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            inner.set_margin_start(12);
+            inner.set_margin_end(12);
+            inner.set_margin_top(10);
+            inner.set_margin_bottom(10);
+
+            // Header row: red alert icon + "New login. Was this you?" + dismiss X
+            let hdr = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+            icon.add_css_class("error");
+            hdr.append(&icon);
+            let title_lbl = gtk::Label::builder()
+                .label("New login. Was this you?")
+                .xalign(0.0)
+                .hexpand(true)
+                .css_classes(["heading"])
+                .build();
+            hdr.append(&title_lbl);
+            let dismiss_btn = gtk::Button::builder()
+                .icon_name("window-close-symbolic")
+                .tooltip_text("Dismiss alert for this device")
+                .css_classes(["flat", "circular"])
+                .build();
+            {
+                let ctx_d = Arc::clone(&self.ctx);
+                let aid = alert.account_id;
+                let did = alert.device_id.clone();
+                dismiss_btn.connect_clicked(move |_| {
+                    let core = Arc::clone(&ctx_d.core);
+                    let dev = did.clone();
+                    ctx_d.spawn_bg(
+                        async move {
+                            if let Some(mx) = core.backends.get_matrix(aid) {
+                                let _ = mx.dismiss_unverified_login_alert(&dev).await;
+                            }
+                            Ok::<(), String>(())
+                        },
+                        |_| {},
+                    );
+                });
+            }
+            hdr.append(&dismiss_btn);
+            inner.append(&hdr);
+
+            // Details: device name + Unverified · Last activity HH:MM · IP · device_id
+            let mut meta_parts: Vec<String> = vec!["Unverified".to_string()];
+            if alert.last_seen_ts > 0 {
+                let secs = alert.last_seen_ts / 1000;
+                if let Some(dt) = chrono::DateTime::from_timestamp(secs, 0) {
+                    let local = dt.with_timezone(&chrono::Local);
+                    meta_parts.push(format!("Last activity {}", local.format("%H:%M")));
+                }
+            }
+            if !alert.last_seen_ip.is_empty() {
+                meta_parts.push(alert.last_seen_ip.clone());
+            }
+            meta_parts.push(alert.device_id.clone());
+            let mut detail_text = format!("{}\n{}", alert.display_name, meta_parts.join(" · "));
+            if alert.total_unverified > 1 {
+                detail_text.push_str(&format!(
+                    "\n(+{} more unverified session{})",
+                    alert.total_unverified - 1,
+                    if alert.total_unverified - 1 == 1 { "" } else { "s" }
+                ));
+            }
+            let detail_lbl = gtk::Label::builder()
+                .label(&detail_text)
+                .xalign(0.0)
+                .wrap(true)
+                .wrap_mode(pango::WrapMode::WordChar)
+                .css_classes(["dim-label", "caption"])
+                .build();
+            inner.append(&detail_lbl);
+
+            // Buttons: [ No ]  [ Yes, it was me ]
+            let btns = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            btns.set_halign(gtk::Align::End);
+            btns.set_margin_top(4);
+
+            let no_btn = gtk::Button::builder()
+                .label("No")
+                .css_classes(["destructive-action", "pill"])
+                .build();
+            {
+                let ctx_n = Arc::clone(&self.ctx);
+                let alert_c = alert.clone();
+                no_btn.connect_clicked(move |_| {
+                    let dlg = crate::dialogs::BaseDialog::new(
+                        Arc::clone(&ctx_n),
+                        "Sign Out Unrecognized Device?",
+                        None,
+                        440,
+                        320,
+                        false,
+                    );
+                    let grp = dlg.group(
+                        &alert_c.display_name,
+                        &format!(
+                            "Device ID: {}\nIP: {}\n\nSign out this session from your Matrix account. Enter your Matrix password if your homeserver requires confirmation.",
+                            alert_c.device_id,
+                            if alert_c.last_seen_ip.is_empty() {
+                                "unknown"
+                            } else {
+                                alert_c.last_seen_ip.as_str()
+                            }
+                        ),
+                    );
+                    let pw_row = adw::PasswordEntryRow::builder()
+                        .title("Matrix Password (if required)")
+                        .build();
+                    grp.add(&pw_row);
+
+                    let status_l = gtk::Label::builder()
+                        .css_classes(["dim-label", "caption"])
+                        .wrap(true)
+                        .xalign(0.0)
+                        .margin_top(6)
+                        .build();
+                    let action_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    action_row.set_halign(gtk::Align::End);
+                    action_row.set_margin_top(10);
+                    let dismiss_only = gtk::Button::builder()
+                        .label("Just Dismiss")
+                        .css_classes(["pill"])
+                        .build();
+                    let sign_out_btn = gtk::Button::builder()
+                        .label("Sign Out Device")
+                        .css_classes(["destructive-action", "pill"])
+                        .build();
+                    action_row.append(&dismiss_only);
+                    action_row.append(&sign_out_btn);
+                    let wrap_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+                    wrap_box.append(&status_l);
+                    wrap_box.append(&action_row);
+                    grp.add(&wrap_box);
+
+                    {
+                        let ctx_dis = Arc::clone(&ctx_n);
+                        let aid = alert_c.account_id;
+                        let did = alert_c.device_id.clone();
+                        let dlg_w = dlg.dialog.downgrade();
+                        dismiss_only.connect_clicked(move |_| {
+                            let core = Arc::clone(&ctx_dis.core);
+                            let dev = did.clone();
+                            let dw = dlg_w.clone();
+                            ctx_dis.spawn_bg(
+                                async move {
+                                    if let Some(mx) = core.backends.get_matrix(aid) {
+                                        let _ = mx.dismiss_unverified_login_alert(&dev).await;
+                                    }
+                                    Ok::<(), String>(())
+                                },
+                                move |_| {
+                                    if let Some(d) = dw.upgrade() {
+                                        d.close();
+                                    }
+                                },
+                            );
+                        });
+                    }
+                    {
+                        let ctx_so = Arc::clone(&ctx_n);
+                        let aid = alert_c.account_id;
+                        let did = alert_c.device_id.clone();
+                        let pw = pw_row.clone();
+                        let sl = status_l.clone();
+                        let dlg_w = dlg.dialog.downgrade();
+                        sign_out_btn.connect_clicked(move |btn| {
+                            btn.set_sensitive(false);
+                            sl.set_text("Signing out device…");
+                            let pass = pw.text().to_string();
+                            let core = Arc::clone(&ctx_so.core);
+                            let dev = did.clone();
+                            let btn_c = btn.clone();
+                            let sl_c = sl.clone();
+                            let dw = dlg_w.clone();
+                            let ctx_t = Arc::clone(&ctx_so);
+                            ctx_so.spawn_bg(
+                                async move {
+                                    let Some(mx) = core.backends.get_matrix(aid) else {
+                                        return Err("Matrix session offline".to_string());
+                                    };
+                                    let pw_opt = (!pass.trim().is_empty()).then_some(pass.as_str());
+                                    mx.delete_own_device(&dev, pw_opt)
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                },
+                                move |res| {
+                                    btn_c.set_sensitive(true);
+                                    match res {
+                                        Ok(()) => {
+                                            ctx_t.toast("Device signed out");
+                                            if let Some(d) = dw.upgrade() {
+                                                d.close();
+                                            }
+                                        }
+                                        Err(e) => {
+                                            sl_c.set_text(&format!("Sign-out failed: {e}"));
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    }
+                    dlg.present(ctx_n.window().as_ref());
+                });
+            }
+
+            let yes_btn = gtk::Button::builder()
+                .label("Yes, it was me")
+                .css_classes(["suggested-action", "pill"])
+                .build();
+            {
+                let ctx_y = Arc::clone(&self.ctx);
+                let aid = alert.account_id;
+                let uid = alert.user_id.clone();
+                let did = alert.device_id.clone();
+                yes_btn.connect_clicked(move |_| {
+                    crate::matrix_verify::show_verify_dialog_for_device(
+                        &ctx_y,
+                        aid,
+                        &uid,
+                        &did,
+                        true,
+                    );
+                });
+            }
+
+            btns.append(&no_btn);
+            btns.append(&yes_btn);
+            inner.append(&btns);
+            card.append(&inner);
+            self.unverified_login_box.append(&card);
+            break; // Show one alert card at a time to keep the sidebar tidy.
+        }
+        self.unverified_login_box.set_visible(shown > 0);
     }
 
     fn update_subtitle(&self) {
@@ -974,10 +1649,24 @@ impl Sidebar {
             lb.append(&all_row);
         }
 
+        let has_xmpp = accounts.iter().any(|a| a.row.protocol == Protocol::Xmpp);
+        let has_matrix = accounts.iter().any(|a| a.row.protocol == Protocol::Matrix);
+        let show_proto_badge = has_xmpp && has_matrix;
+
         for acc in &accounts {
+            let state_txt = account_state_text(acc);
+            let sub = if show_proto_badge {
+                let p = match acc.row.protocol {
+                    Protocol::Matrix => "Matrix",
+                    Protocol::Xmpp => "XMPP",
+                };
+                format!("{p} · {state_txt}")
+            } else {
+                state_txt
+            };
             let row = adw::ExpanderRow::builder()
                 .title(widgets::escape(&acc.display_name()))
-                .subtitle(widgets::escape(&account_state_text(acc)))
+                .subtitle(widgets::escape(&sub))
                 .build();
             let av = Avatar::new(
                 32,
@@ -1141,10 +1830,8 @@ impl Sidebar {
                     .accounts
                     .set_option(account_id, "_status", Value::String(st.clone()))
                     .await;
-                if let Some(sess) = core.sessions.get(account_id)
-                    && sess.online()
-                {
-                    let _ = sess.send_presence(&show_s, &st, None, None, &[]);
+                if core.backends.get(account_id).is_some_and(|b| b.online()) {
+                    core.set_presence(Some(account_id), &show_s, &st).await;
                 } else {
                     core.connect_account(account_id).await?;
                 }
@@ -1187,14 +1874,36 @@ impl Sidebar {
         let group = gio::SimpleActionGroup::new();
         let cid = chat.row.id;
 
+        let is_matrix = self
+            .ctx
+            .core
+            .accounts
+            .get(chat.row.account_id)
+            .is_some_and(|a| a.is_matrix());
+
         {
             let ctx = Arc::clone(&self.ctx);
             let pinned = chat.row.pinned;
+            let aid = chat.row.account_id;
+            let rj = chat.row.jid.clone();
             let a = gio::SimpleAction::new("pin", None);
             a.connect_activate(move |_, _| {
                 let core = Arc::clone(&ctx.core);
+                let rj2 = rj.clone();
                 ctx.spawn_bg_res(
-                    async move { core.chats.set_pinned(cid, !pinned).await },
+                    async move {
+                        core.chats.set_pinned(cid, !pinned).await?;
+                        if is_matrix
+                            && let Some(mx) = core.backends.get_matrix(aid).filter(|m| m.online())
+                        {
+                            if !pinned {
+                                let _ = mx.put_room_tag(&rj2, "m.favourite", Some(0.5)).await;
+                            } else {
+                                let _ = mx.delete_room_tag(&rj2, "m.favourite").await;
+                            }
+                        }
+                        Ok(())
+                    },
                     |_| {},
                 );
             });
@@ -1254,6 +1963,136 @@ impl Sidebar {
             group.add_action(&a);
         }
 
+        if is_matrix {
+            let ctx = Arc::clone(&self.ctx);
+            let aid = chat.row.account_id;
+            let rj = chat.row.jid.clone();
+            let is_dm = chat.row.chat_type == "dm";
+            let a = gio::SimpleAction::new("toggle-direct", None);
+            a.connect_activate(move |_, _| {
+                let core = Arc::clone(&ctx.core);
+                let rj2 = rj.clone();
+                ctx.spawn_bg_res(
+                    async move {
+                        let mx = core
+                            .backends
+                            .get_matrix(aid)
+                            .filter(|m| m.online())
+                            .ok_or_else(|| {
+                                ward_core::CoreError::NotConnected("Not connected".into())
+                            })?;
+                        mx.set_room_is_direct(&rj2, None, !is_dm).await
+                    },
+                    |_| {},
+                );
+            });
+            group.add_action(&a);
+
+            let ctx2 = Arc::clone(&self.ctx);
+            let rj2 = chat.row.jid.clone();
+            let a2 = gio::SimpleAction::new("mark-unread", None);
+            a2.connect_activate(move |_, _| {
+                let core = Arc::clone(&ctx2.core);
+                let rj3 = rj2.clone();
+                ctx2.spawn_bg_res(
+                    async move {
+                        if let Some(mx) = core.backends.get_matrix(aid).filter(|m| m.online()) {
+                            mx.set_marked_unread(&rj3, true).await?;
+                        }
+                        Ok(())
+                    },
+                    |_| {},
+                );
+            });
+            group.add_action(&a2);
+
+            let is_low = chat
+                .row
+                .options
+                .get("tags")
+                .and_then(|v| v.get("m.lowpriority"))
+                .is_some();
+            let ctx3 = Arc::clone(&self.ctx);
+            let rj3 = chat.row.jid.clone();
+            let a3 = gio::SimpleAction::new("lowpriority", None);
+            a3.connect_activate(move |_, _| {
+                let core = Arc::clone(&ctx3.core);
+                let rj4 = rj3.clone();
+                ctx3.spawn_bg_res(
+                    async move {
+                        let mx = core
+                            .backends
+                            .get_matrix(aid)
+                            .filter(|m| m.online())
+                            .ok_or_else(|| {
+                                ward_core::CoreError::NotConnected("Not connected".into())
+                            })?;
+                        if is_low {
+                            mx.delete_room_tag(&rj4, "m.lowpriority").await
+                        } else {
+                            mx.put_room_tag(&rj4, "m.lowpriority", Some(0.5)).await
+                        }
+                    },
+                    |_| {},
+                );
+            });
+            group.add_action(&a3);
+
+            let s_tag = self.clone();
+            let aid_t = chat.row.account_id;
+            let rj_t = chat.row.jid.clone();
+            let a4 = gio::SimpleAction::new("custom-tag", None);
+            a4.connect_activate(move |_, _| {
+                let dlg = crate::dialogs::BaseDialog::new(
+                    Arc::clone(&s_tag.ctx),
+                    "Add Room Tag",
+                    Some("Add Tag"),
+                    360,
+                    220,
+                    false,
+                );
+                let g = dlg.group("Matrix Room Tag", "Custom tags use the u.<name> prefix");
+                let er = adw::EntryRow::builder().title("Tag name (e.g. u.work)").build();
+                g.add(&er);
+                if let Some(btn) = &dlg.action_button {
+                    let b_c = dlg.clone();
+                    let rj4 = rj_t.clone();
+                    btn.connect_clicked(move |_| {
+                        let mut tag = er.text().trim().to_string();
+                        if tag.is_empty() {
+                            return;
+                        }
+                        if !tag.starts_with("u.") && !tag.starts_with("m.") {
+                            tag = format!("u.{tag}");
+                        }
+                        let core = Arc::clone(&b_c.ctx.core);
+                        let rj5 = rj4.clone();
+                        let b2 = b_c.clone();
+                        b_c.ctx.spawn_bg_res(
+                            async move {
+                                let mx = core
+                                    .backends
+                                    .get_matrix(aid_t)
+                                    .filter(|m| m.online())
+                                    .ok_or_else(|| {
+                                        ward_core::CoreError::NotConnected("Not connected".into())
+                                    })?;
+                                mx.put_room_tag(&rj5, &tag, None).await
+                            },
+                            move |_| {
+                                b2.toast("Room tag added");
+                                b2.close();
+                            },
+                        );
+                    });
+                }
+                if let Some(win) = s_tag.ctx.window() {
+                    dlg.present(Some(&win));
+                }
+            });
+            group.add_action(&a4);
+        }
+
         target.insert_action_group("row", Some(&group));
         let menu = gio::Menu::new();
         menu.append(
@@ -1263,6 +2102,33 @@ impl Sidebar {
         menu.append(Some("Rename…"), Some("row.rename"));
         if chat.row.unread > 0 {
             menu.append(Some("Mark as read"), Some("row.read"));
+        } else if is_matrix {
+            menu.append(Some("Mark as unread"), Some("row.mark-unread"));
+        }
+        if is_matrix {
+            menu.append(
+                Some(if chat.row.chat_type == "dm" {
+                    "Mark as Group Room"
+                } else {
+                    "Mark as Direct Message"
+                }),
+                Some("row.toggle-direct"),
+            );
+            let is_low = chat
+                .row
+                .options
+                .get("tags")
+                .and_then(|v| v.get("m.lowpriority"))
+                .is_some();
+            menu.append(
+                Some(if is_low {
+                    "Remove Low Priority"
+                } else {
+                    "Mark Low Priority"
+                }),
+                Some("row.lowpriority"),
+            );
+            menu.append(Some("Add Tag (u.* )…"), Some("row.custom-tag"));
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
         menu.append(
@@ -1285,6 +2151,230 @@ impl Sidebar {
             }),
             Some("row.close"),
         );
+
+        let pop = gtk::PopoverMenu::from_model(Some(&menu));
+        pop.set_parent(target);
+        pop.connect_closed(|p| {
+            let p_c = p.clone();
+            glib::idle_add_local_once(move || {
+                if p_c.parent().is_some() {
+                    p_c.unparent();
+                }
+            });
+        });
+        pop.popup();
+    }
+
+    fn show_contact_menu(&self, target: &gtk::Widget, contact: ContactRuntime) {
+        let group = gio::SimpleActionGroup::new();
+        let aid = contact.row.account_id;
+        let jid = contact.row.jid.clone();
+        let disp = contact.display_name.clone();
+        let is_matrix = self
+            .ctx
+            .core
+            .accounts
+            .get(aid)
+            .is_some_and(|a| a.row.protocol == Protocol::Matrix);
+        let calls_enabled =
+            self.ctx.core.settings.get_bool("calls.enabled") && contact.show != "offline";
+
+        {
+            let s = self.clone();
+            let c = contact.clone();
+            let a = gio::SimpleAction::new("message", None);
+            a.connect_activate(move |_, _| s.open_contact(c.clone()));
+            group.add_action(&a);
+        }
+        for (act_name, video) in [("call", false), ("video_call", true)] {
+            let ctx = Arc::clone(&self.ctx);
+            let j = jid.clone();
+            let d = disp.clone();
+            let a = gio::SimpleAction::new(act_name, None);
+            a.connect_activate(move |_, _| {
+                let core = Arc::clone(&ctx.core);
+                let ctx2 = Arc::clone(&ctx);
+                let j2 = j.clone();
+                let d2 = d.clone();
+                ctx.spawn_bg_res(
+                    async move {
+                        core.chats
+                            .get_or_create(aid, &j2, "chat", &d2, true, false)
+                            .await
+                    },
+                    move |chat| ctx2.start_call(chat.row.id, video),
+                );
+            });
+            group.add_action(&a);
+        }
+        {
+            let ctx = Arc::clone(&self.ctx);
+            let j = jid.clone();
+            let d = disp.clone();
+            let a = gio::SimpleAction::new("details", None);
+            a.connect_activate(move |_, _| {
+                let core = Arc::clone(&ctx.core);
+                let ctx2 = Arc::clone(&ctx);
+                let j2 = j.clone();
+                let d2 = d.clone();
+                ctx.spawn_bg_res(
+                    async move {
+                        core.chats
+                            .get_or_create(aid, &j2, "chat", &d2, true, false)
+                            .await
+                    },
+                    move |chat| ctx2.open_details(chat.row.id),
+                );
+            });
+            group.add_action(&a);
+        }
+        {
+            let ctx = Arc::clone(&self.ctx);
+            let j = jid.clone();
+            let a = gio::SimpleAction::new("verify", None);
+            a.connect_activate(move |_, _| ctx.open_trust(aid, &j));
+            group.add_action(&a);
+        }
+        {
+            let ctx = Arc::clone(&self.ctx);
+            let j = jid.clone();
+            let a = gio::SimpleAction::new("copy_id", None);
+            a.connect_activate(move |_, _| {
+                if let Some(display) = gtk::gdk::Display::default() {
+                    display.clipboard().set_text(&j);
+                }
+                ctx.toast(&format!("Copied {j}"));
+            });
+            group.add_action(&a);
+        }
+        {
+            let ctx = Arc::clone(&self.ctx);
+            let j = jid.clone();
+            let blocked = contact.row.blocked;
+            let a = gio::SimpleAction::new("block", None);
+            a.connect_activate(move |_, _| {
+                let core = Arc::clone(&ctx.core);
+                let ctx2 = Arc::clone(&ctx);
+                let j2 = j.clone();
+                ctx.spawn_bg_res(
+                    async move {
+                        if is_matrix {
+                            let mx = core
+                                .backends
+                                .get_matrix(aid)
+                                .filter(|m| m.online())
+                                .ok_or_else(|| {
+                                    ward_core::CoreError::NotConnected("Not connected".into())
+                                })?;
+                            let mut list = mx.get_ignored_users().await.unwrap_or_default();
+                            let now_ignored = if let Some(pos) = list.iter().position(|u| u == &j2) {
+                                list.remove(pos);
+                                false
+                            } else {
+                                list.push(j2.clone());
+                                true
+                            };
+                            mx.set_ignored_users(&list).await?;
+                            return Ok::<bool, ward_core::CoreError>(now_ignored);
+                        }
+                        let sess = core
+                            .sessions
+                            .get(aid)
+                            .filter(|s| s.online())
+                            .ok_or_else(|| {
+                                ward_core::CoreError::NotConnected("Not connected".into())
+                            })?;
+                        if blocked {
+                            core.roster.unblock(&sess, &j2).await?;
+                            Ok(false)
+                        } else {
+                            core.roster.block(&sess, &j2, false).await?;
+                            Ok(true)
+                        }
+                    },
+                    move |now_blocked| {
+                        ctx2.toast(if now_blocked {
+                            if is_matrix { "Ignored user" } else { "Blocked contact" }
+                        } else if is_matrix {
+                            "Unignored user"
+                        } else {
+                            "Unblocked contact"
+                        });
+                    },
+                );
+            });
+            group.add_action(&a);
+        }
+        {
+            let ctx = Arc::clone(&self.ctx);
+            let j = jid.clone();
+            let d = disp.clone();
+            let t = target.clone();
+            let a = gio::SimpleAction::new("remove", None);
+            a.connect_activate(move |_, _| {
+                let ctx2 = Arc::clone(&ctx);
+                let j2 = j.clone();
+                widgets::alert(
+                    Some(&t),
+                    &format!("Remove {d}?"),
+                    &format!("Remove {j} from your contacts?"),
+                    &[
+                        ("cancel", "Cancel", adw::ResponseAppearance::Default),
+                        ("remove", "Remove", adw::ResponseAppearance::Destructive),
+                    ],
+                    None::<&gtk::Widget>,
+                    move |resp| {
+                        if resp != "remove" {
+                            return;
+                        }
+                        let core = Arc::clone(&ctx2.core);
+                        let ctx3 = Arc::clone(&ctx2);
+                        let j3 = j2.clone();
+                        ctx2.spawn_bg_res(
+                            async move {
+                                let sess = core
+                                    .sessions
+                                    .get(aid)
+                                    .filter(|s| s.online())
+                                    .ok_or_else(|| {
+                                        ward_core::CoreError::NotConnected("Not connected".into())
+                                    })?;
+                                core.roster.remove_contact(&sess, &j3).await
+                            },
+                            move |_| ctx3.toast("Contact removed"),
+                        );
+                    },
+                );
+            });
+            group.add_action(&a);
+        }
+
+        target.insert_action_group("contact", Some(&group));
+        let menu = gio::Menu::new();
+        menu.append(Some("Message"), Some("contact.message"));
+        if calls_enabled {
+            menu.append(Some("Start audio call"), Some("contact.call"));
+            menu.append(Some("Start video call"), Some("contact.video_call"));
+        }
+        menu.append(Some("Details"), Some("contact.details"));
+        menu.append(Some("Verify devices…"), Some("contact.verify"));
+        menu.append(
+            Some(if is_matrix { "Copy Matrix ID" } else { "Copy address" }),
+            Some("contact.copy_id"),
+        );
+        menu.append(
+            Some(if is_matrix {
+                "Ignore / unignore user"
+            } else if contact.row.blocked {
+                "Unblock"
+            } else {
+                "Block"
+            }),
+            Some("contact.block"),
+        );
+        if !is_matrix {
+            menu.append(Some("Remove contact…"), Some("contact.remove"));
+        }
 
         let pop = gtk::PopoverMenu::from_model(Some(&menu));
         pop.set_parent(target);

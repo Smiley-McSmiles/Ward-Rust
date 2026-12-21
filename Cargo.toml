@@ -7,13 +7,14 @@ members = [
     "crates/ward-storage",
     "crates/ward-markup",
     "crates/ward-calls",
+    "crates/ward-matrix",
     "crates/ward-core",
     "crates/ward-bridge",
     "crates/ward-gtk",
 ]
 
 [workspace.package]
-version = "1.1.6"
+version = "1.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/smiley-mcsmiles/Ward-Rust"
@@ -26,6 +27,7 @@ ward-xmpp = { path = "crates/ward-xmpp" }
 ward-storage = { path = "crates/ward-storage" }
 ward-markup = { path = "crates/ward-markup" }
 ward-calls = { path = "crates/ward-calls" }
+ward-matrix = { path = "crates/ward-matrix" }
 ward-core = { path = "crates/ward-core" }
 ward-bridge = { path = "crates/ward-bridge" }
 
@@ -68,6 +70,14 @@ hex = "0.4.3"
 
 # WebRTC / Calls (pure-Rust Sans-IO, zero GStreamer/OpenSSL)
 str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
+
+# Matrix E2EE, SSSS, LiveKit SFU WebSocket & Protobuf
+vodozemac = { version = "0.12", features = ["insecure-pk-encryption"] }
+pbkdf2 = "0.13"
+bs58 = "0.5"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+prost = "0.14"
+futures-util = "0.3"
 
 # Desktop integration (pure-Rust D-Bus / Secret Service, zero libsecret C dep)
 oo7 = "0.7.3"

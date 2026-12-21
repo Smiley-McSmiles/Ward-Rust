@@ -222,7 +222,7 @@ impl Element {
             return;
         }
         out.push('>');
-        let child_parent_ns = if self.ns.is_empty() { parent_ns } else { &self.ns };
+        let child_parent_ns = &self.ns;
         for child in &self.children {
             match child {
                 Node::Text(t) => out.push_str(&partial_escape(t)),
@@ -642,26 +642,35 @@ fn find_complete_element_end(buf: &[u8]) -> Result<Option<usize>> {
             i += 1;
             continue;
         }
-        if buf[i..].starts_with(b"<!--") {
+        let tail = &buf[i..];
+        if tail.starts_with(b"<!--") {
             let Some(rel) = find_bytes(&buf[i + 4..], b"-->") else {
                 return Ok(None);
             };
             i += 4 + rel + 3;
             continue;
         }
-        if buf[i..].starts_with(b"<![CDATA[") {
+        if tail.starts_with(b"<![CDATA[") {
             let Some(rel) = find_bytes(&buf[i + 9..], b"]]>") else {
                 return Ok(None);
             };
             i += 9 + rel + 3;
             continue;
         }
-        if buf[i..].starts_with(b"<?") {
+        if tail.starts_with(b"<?") {
             let Some(rel) = find_bytes(&buf[i + 2..], b"?>") else {
                 return Ok(None);
             };
             i += 2 + rel + 2;
             continue;
+        }
+        if tail.starts_with(b"<!") {
+            if b"<!--".starts_with(tail) || b"<![CDATA[".starts_with(tail) {
+                return Ok(None);
+            }
+            return Err(XmppError::Stream(
+                "restricted XML (DOCTYPE/ENTITY forbidden by RFC 6120 §11.1)".into(),
+            ));
         }
         if buf[i..].starts_with(b"</") {
             let Some(rel_gt) = find_tag_gt(&buf[i..]) else {

@@ -20,12 +20,6 @@ pub const NS_MUC: &str = ward_xmpp::NS_MUC;
 pub const NS_CHANNEL_SEARCH: &str = "urn:xmpp:channel-search:0:search";
 pub const NS_MAM_FEATURE: &str = ward_xmpp::NS_MAM;
 
-#[derive(Debug, Clone, Default)]
-pub struct ServiceEntry {
-    pub jid: String,
-    pub info: DiscoInfo,
-}
-
 pub struct DiscoService {
     core: Weak<Core>,
     db: DbHandle,

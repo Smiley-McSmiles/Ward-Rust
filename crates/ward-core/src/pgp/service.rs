@@ -198,6 +198,7 @@ impl PgpService {
         if let Some(ref f) = own_fpr {
             fpr_targets.insert(f.clone());
         }
+        let mut peer_key_count = 0usize;
         for r in &recips {
             let r_owned = r.clone();
             for row in self
@@ -206,11 +207,15 @@ impl PgpService {
                 .await?
             {
                 if row.trust != "DISTRUSTED" {
+                    if *r != own {
+                        peer_key_count += 1;
+                    }
                     fpr_targets.insert(row.fingerprint);
                 }
             }
         }
-        if fpr_targets.is_empty() {
+        let needs_peer_key = recips.iter().any(|r| *r != own);
+        if fpr_targets.is_empty() || (needs_peer_key && peer_key_count == 0) {
             return Err(CoreError::EncryptionBlocked(format!(
                 "No OpenPGP keys found for {}",
                 chat.row.jid
@@ -302,7 +307,9 @@ impl PgpService {
             inc.decrypt_error = "Rejected an OpenPGP message: not a signcrypt element".to_string();
             return;
         }
-        let expect_to: Vec<String> = if inc.outgoing {
+        let expect_to: Vec<String> = if inc.pm.msg_type == "groupchat" {
+            vec![bare_jid(&inc.pm.from_jid), bare_jid(&session.jid())]
+        } else if inc.outgoing {
             vec![bare_jid(&inc.peer)]
         } else {
             vec![bare_jid(&session.jid())]

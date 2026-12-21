@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gtk4 as gtk;
 use gtk::pango;
 use gtk::prelude::*;
-use ward_core::{ChatRuntime, ContactRuntime};
+use ward_core::{ChatRuntime, ContactRuntime, Protocol};
 use ward_storage::colors;
 
 use crate::context::AppContext;
@@ -21,6 +21,7 @@ pub struct ChatRow {
     stripe: gtk::Box,
     avatar: Avatar,
     title: gtk::Label,
+    proto_badge: gtk::Label,
     pin_icon: gtk::Image,
     muted_icon: gtk::Image,
     time: gtk::Label,
@@ -54,6 +55,12 @@ impl ChatRow {
         title.set_ellipsize(pango::EllipsizeMode::End);
         title.add_css_class("chat-row-title");
         top.append(&title);
+
+        let proto_badge = gtk::Label::new(None);
+        proto_badge.add_css_class("caption");
+        proto_badge.add_css_class("dim-label");
+        proto_badge.set_visible(false);
+        top.append(&proto_badge);
 
         let pin_icon = gtk::Image::from_icon_name("ward-pin-symbolic");
         pin_icon.add_css_class("dim-label");
@@ -91,6 +98,7 @@ impl ChatRow {
             stripe,
             avatar,
             title,
+            proto_badge,
             pin_icon,
             muted_icon,
             time,
@@ -183,6 +191,16 @@ impl ChatRow {
             };
             self.badge.set_text(&badge_txt);
         }
+        let accounts = self.ctx.core.accounts.list();
+        let acc_opt = self.ctx.core.accounts.get(chat.row.account_id);
+        let acc_color = acc_opt.as_ref().map(|acc| {
+            if acc.row.color.is_empty() {
+                colors::hex_color(&acc.row.jid, false)
+            } else {
+                acc.row.color.clone()
+            }
+        });
+
         self.badge.remove_css_class("muted");
         self.badge.remove_css_class("mention");
         if mentions > 0 {
@@ -190,6 +208,12 @@ impl ChatRow {
         } else if muted {
             self.badge.add_css_class("muted");
         }
+        apply_badge_color(
+            &self.badge,
+            (mentions == 0 && !muted)
+                .then_some(acc_color.as_deref())
+                .flatten(),
+        );
 
         if unread > 0 || mentions > 0 {
             self.root.add_css_class("unread");
@@ -197,16 +221,27 @@ impl ChatRow {
             self.root.remove_css_class("unread");
         }
 
-        let accounts = self.ctx.core.accounts.list();
-        if accounts.len() > 1 && account_filter.is_empty() {
-            if let Some(acc) = self.ctx.core.accounts.get(chat.row.account_id) {
-                let color = if acc.row.color.is_empty() {
-                    colors::hex_color(&acc.row.jid, false)
-                } else {
-                    acc.row.color.clone()
+        let has_xmpp = accounts.iter().any(|a| a.row.protocol == Protocol::Xmpp);
+        let has_matrix = accounts.iter().any(|a| a.row.protocol == Protocol::Matrix);
+        if has_xmpp && has_matrix {
+            if let Some(ref acc) = acc_opt {
+                let tag = match acc.row.protocol {
+                    Protocol::Matrix => "MX",
+                    Protocol::Xmpp => "XMPP",
                 };
+                self.proto_badge.set_text(tag);
+                self.proto_badge.set_visible(true);
+            } else {
+                self.proto_badge.set_visible(false);
+            }
+        } else {
+            self.proto_badge.set_visible(false);
+        }
+
+        if accounts.len() > 1 && account_filter.is_empty() {
+            if let (Some(acc), Some(color)) = (&acc_opt, &acc_color) {
                 self.stripe.set_visible(true);
-                apply_stripe_color(&self.stripe, &color);
+                apply_stripe_color(&self.stripe, color);
                 self.root.set_tooltip_text(Some(&acc.display_name()));
             } else {
                 self.stripe.set_visible(false);
@@ -223,8 +258,70 @@ impl ChatRow {
     }
 }
 
+fn sanitize_hex_suffix(color: &str) -> String {
+    color
+        .trim_start_matches('#')
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect()
+}
+
+fn apply_badge_color(widget: &gtk::Label, color: Option<&str>) {
+    let Some(hex) = color else {
+        for c in widget.css_classes() {
+            if c.starts_with("badge-acc-") {
+                widget.remove_css_class(&c);
+            }
+        }
+        return;
+    };
+    let suffix = sanitize_hex_suffix(hex);
+    if suffix.is_empty() {
+        return;
+    }
+    let cls = format!("badge-acc-{suffix}");
+    if widget.has_css_class(&cls) {
+        return;
+    }
+    for c in widget.css_classes() {
+        if c.starts_with("badge-acc-") {
+            widget.remove_css_class(&c);
+        }
+    }
+    if let Some(display) = gtk::gdk::Display::default() {
+        thread_local! {
+            static PROVIDERS: RefCell<std::collections::HashSet<String>> = RefCell::new(Default::default());
+        }
+        let need = PROVIDERS.with(|p| p.borrow_mut().insert(cls.clone()));
+        if need {
+            let fg = if let Ok(rgba) = gtk::gdk::RGBA::parse(hex) {
+                let luma = 0.299 * (rgba.red() as f64 * 255.0)
+                    + 0.587 * (rgba.green() as f64 * 255.0)
+                    + 0.114 * (rgba.blue() as f64 * 255.0);
+                if luma > 165.0 { "#000000" } else { "#ffffff" }
+            } else {
+                "#ffffff"
+            };
+            let prov = gtk::CssProvider::new();
+            prov.load_from_string(&format!(
+                ".unread-badge.{cls} {{ background-color: {hex}; color: {fg}; }}"
+            ));
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &prov,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+    }
+    widget.add_css_class(&cls);
+}
+
 fn apply_stripe_color(widget: &gtk::Box, color: &str) {
-    let cls = format!("stripe-{}", color.trim_start_matches('#'));
+    let suffix = sanitize_hex_suffix(color);
+    if suffix.is_empty() {
+        return;
+    }
+    let cls = format!("stripe-{suffix}");
     if widget.has_css_class(&cls) {
         return;
     }
@@ -259,6 +356,7 @@ pub struct ContactRow {
     title: gtk::Label,
     subtitle: gtk::Label,
     pending: gtk::Image,
+    contact: Rc<RefCell<Option<ContactRuntime>>>,
 }
 
 impl ContactRow {
@@ -298,6 +396,7 @@ impl ContactRow {
             title,
             subtitle,
             pending,
+            contact: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -305,7 +404,16 @@ impl ContactRow {
         &self.root
     }
 
+    pub fn contact(&self) -> Option<ContactRuntime> {
+        self.contact.borrow().clone()
+    }
+
+    pub fn unbind(&self) {
+        *self.contact.borrow_mut() = None;
+    }
+
     pub fn bind(&self, c: &ContactRuntime) {
+        *self.contact.borrow_mut() = Some(c.clone());
         self.title.set_text(&c.display_name);
         self.avatar.update(
             &c.display_name,

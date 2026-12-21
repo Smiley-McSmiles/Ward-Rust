@@ -13,7 +13,7 @@ use gtk4 as gtk;
 use gtk::{gdk, gio, glib, pango};
 use libadwaita as adw;
 use libadwaita::prelude::*;
-use ward_core::{ChatRuntime, MessageView, ScheduledRow};
+use ward_core::{ChatRuntime, MessageView, Protocol, ScheduledRow};
 use ward_markup::emoji;
 
 use super::emoji_picker;
@@ -49,6 +49,12 @@ pub struct Composer {
     buffer: gtk::TextBuffer,
     placeholder: gtk::Label,
     send_button: gtk::Button,
+    voice_button: gtk::ToggleButton,
+    voice_recorder: Rc<RefCell<Option<widgets::VoiceRecorder>>>,
+    voice_timer: Rc<RefCell<Option<glib::SourceId>>>,
+    matrix_more_btn: gtk::MenuButton,
+    disabled_label: gtk::Label,
+    input_row: gtk::Box,
     send_menu_popover: Rc<RefCell<Option<gtk::Popover>>>,
     completion_popover: gtk::Popover,
     completion_list: gtk::ListBox,
@@ -56,6 +62,7 @@ pub struct Composer {
     completion_word: Rc<RefCell<String>>,
     chat: Rc<RefCell<Option<ChatRuntime>>>,
     reply_to: Rc<RefCell<Option<MessageView>>>,
+    thread_root_id: Rc<RefCell<Option<String>>>,
     editing: Rc<RefCell<Option<MessageView>>>,
     loading: Rc<Cell<bool>>,
     pause_timer: Rc<RefCell<Option<glib::SourceId>>>,
@@ -128,6 +135,16 @@ impl Composer {
             .build();
         root.append(&staging_box);
 
+        // Disabled banner (e.g. Tombstone upgraded room)
+        let disabled_label = gtk::Label::builder()
+            .xalign(0.5)
+            .css_classes(["dim-label", "caption"])
+            .margin_top(6)
+            .margin_bottom(6)
+            .visible(false)
+            .build();
+        root.append(&disabled_label);
+
         // Input row
         let row = gtk::Box::builder().spacing(6).build();
         root.append(&row);
@@ -139,6 +156,23 @@ impl Composer {
             .tooltip_text("Send a file")
             .build();
         row.append(&attach_button);
+
+        let matrix_more_btn = gtk::MenuButton::builder()
+            .icon_name("list-add-symbolic")
+            .css_classes(["flat", "circular"])
+            .valign(gtk::Align::Center)
+            .tooltip_text("Poll, Location…")
+            .visible(false)
+            .build();
+        row.append(&matrix_more_btn);
+
+        let voice_button = gtk::ToggleButton::builder()
+            .icon_name("ward-mic-symbolic")
+            .css_classes(["flat", "circular"])
+            .valign(gtk::Align::Center)
+            .tooltip_text("Record voice message")
+            .build();
+        row.append(&voice_button);
 
         let box_wrap = gtk::Box::builder()
             .css_classes(["composer-box"])
@@ -223,6 +257,12 @@ impl Composer {
             buffer: buffer.clone(),
             placeholder,
             send_button: send_button.clone(),
+            voice_button: voice_button.clone(),
+            voice_recorder: Rc::new(RefCell::new(None)),
+            voice_timer: Rc::new(RefCell::new(None)),
+            matrix_more_btn: matrix_more_btn.clone(),
+            disabled_label,
+            input_row: row.clone(),
             send_menu_popover: Rc::new(RefCell::new(None)),
             completion_popover: completion_popover.clone(),
             completion_list: completion_list.clone(),
@@ -230,6 +270,7 @@ impl Composer {
             completion_word: Rc::new(RefCell::new(String::new())),
             chat: Rc::new(RefCell::new(None)),
             reply_to: Rc::new(RefCell::new(None)),
+            thread_root_id: Rc::new(RefCell::new(None)),
             editing: Rc::new(RefCell::new(None)),
             loading: Rc::new(Cell::new(false)),
             pause_timer: Rc::new(RefCell::new(None)),
@@ -261,19 +302,90 @@ impl Composer {
             toolbar.append(&b);
         }
 
-        // Emoji picker button
+        // Emoji & Sticker picker button
         {
             let comp_w = Rc::downgrade(&comp);
-            emoji_picker::attach_emoji_button(
+            let comp_w2 = Rc::downgrade(&comp);
+            let comp_w3 = Rc::downgrade(&comp);
+            emoji_picker::attach_composer_emoji_button(
                 &emoji_button,
-                Arc::clone(&ctx.core),
+                Arc::clone(&ctx),
+                Rc::new(move || {
+                    comp_w2.upgrade().and_then(|c| {
+                        c.chat
+                            .borrow()
+                            .as_ref()
+                            .map(|ch| (ch.row.account_id, ch.row.jid.clone()))
+                    })
+                }),
                 Rc::new(move |emoji_str| {
                     if let Some(c) = comp_w.upgrade() {
                         c.insert_text(emoji_str);
                     }
                 }),
+                Rc::new(move |body, mxc_url, mime| {
+                    if let Some(c) = comp_w3.upgrade() {
+                        c.send_sticker_url(body, mxc_url, mime);
+                    }
+                }),
                 None,
             );
+        }
+
+        // Matrix "+" menu (Create Poll, Share Location)
+        {
+            let pop = gtk::Popover::new();
+            let bx = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(2)
+                .margin_top(4)
+                .margin_bottom(4)
+                .margin_start(4)
+                .margin_end(4)
+                .build();
+            let poll_btn = gtk::Button::builder()
+                .label("Create Poll…")
+                .css_classes(["flat"])
+                .build();
+            let loc_btn = gtk::Button::builder()
+                .label("Share Location…")
+                .css_classes(["flat"])
+                .build();
+            bx.append(&poll_btn);
+            bx.append(&loc_btn);
+            pop.set_child(Some(&bx));
+            matrix_more_btn.set_popover(Some(&pop));
+
+            let comp_w = Rc::downgrade(&comp);
+            let pop_w = pop.downgrade();
+            poll_btn.connect_clicked(move |_| {
+                if let Some(p) = pop_w.upgrade() {
+                    p.popdown();
+                }
+                if let Some(c) = comp_w.upgrade() {
+                    c.show_create_poll_dialog();
+                }
+            });
+            let comp_w = Rc::downgrade(&comp);
+            let pop_w = pop.downgrade();
+            loc_btn.connect_clicked(move |_| {
+                if let Some(p) = pop_w.upgrade() {
+                    p.popdown();
+                }
+                if let Some(c) = comp_w.upgrade() {
+                    c.show_location_dialog();
+                }
+            });
+        }
+
+        // Voice message recorder button
+        {
+            let comp_w = Rc::downgrade(&comp);
+            voice_button.connect_toggled(move |b| {
+                if let Some(c) = comp_w.upgrade() {
+                    c.toggle_voice_recording(b.is_active());
+                }
+            });
         }
 
         {
@@ -436,6 +548,15 @@ impl Composer {
         self.cancel(false);
         self.clear_staged_files();
         *self.chat.borrow_mut() = chat.clone();
+        let is_matrix = chat.as_ref().is_some_and(|c| {
+            self.ctx
+                .core
+                .accounts
+                .get(c.row.account_id)
+                .is_some_and(|a| a.row.protocol == Protocol::Matrix)
+        });
+        self.matrix_more_btn.set_visible(is_matrix);
+        self.set_disabled(false, None);
         if chat.is_none() {
             self.set_encryption_class("enc-omemo");
         }
@@ -454,6 +575,14 @@ impl Composer {
                     tv.grab_focus();
                 }
             });
+        }
+    }
+
+    pub fn set_disabled(&self, disabled: bool, reason: Option<&str>) {
+        self.input_row.set_visible(!disabled);
+        self.disabled_label.set_visible(disabled);
+        if let Some(r) = reason {
+            self.disabled_label.set_text(r);
         }
     }
 
@@ -756,7 +885,7 @@ impl Composer {
         self.text_view.grab_focus();
     }
 
-    fn insert_text(&self, txt: &str) {
+    pub fn insert_text(&self, txt: &str) {
         self.buffer.insert_at_cursor(txt);
         self.text_view.grab_focus();
     }
@@ -811,6 +940,60 @@ impl Composer {
             items = emoji::complete(&word, 8)
                 .into_iter()
                 .map(|(name, em)| (format!("{em}  :{name}:"), em.to_string()))
+                .collect();
+        } else if word.starts_with('/')
+            && self.text().starts_with('/')
+            && let Some(ref chat) = *self.chat.borrow()
+        {
+            let is_matrix = self
+                .ctx
+                .core
+                .accounts
+                .get(chat.row.account_id)
+                .is_some_and(|a| a.row.protocol == Protocol::Matrix);
+            let prefix = word[1..].to_ascii_lowercase();
+            let cmds: &[(&str, &str)] = if is_matrix {
+                &[
+                    ("/me ", "/me <action> — Send an emote"),
+                    ("/nick ", "/nick <name> — Change display name"),
+                    ("/myroomnick ", "/myroomnick <name> — Change room nick"),
+                    ("/roomname ", "/roomname <name> — Set room name"),
+                    ("/topic ", "/topic <text> — Set room topic"),
+                    ("/invite ", "/invite <@user:server> — Invite user"),
+                    ("/join ", "/join <#room:server> — Join room"),
+                    ("/part", "/part — Leave room"),
+                    ("/kick ", "/kick <@user:server> [reason]"),
+                    ("/ban ", "/ban <@user:server> [reason]"),
+                    ("/unban ", "/unban <@user:server>"),
+                    ("/op ", "/op <@user:server> [level]"),
+                    ("/deop ", "/deop <@user:server>"),
+                    ("/ignore ", "/ignore <@user:server>"),
+                    ("/unignore ", "/unignore <@user:server>"),
+                    ("/spoiler ", "/spoiler <text> — Send spoiler"),
+                    ("/plain ", "/plain <text> — Send plain text"),
+                    ("/html ", "/html <body> — Send raw HTML"),
+                    ("/rainbow ", "/rainbow <text> — Rainbow text"),
+                    ("/shrug ", "/shrug [text] — ¯\\_(ツ)_/¯"),
+                    ("/tableflip ", "/tableflip [text] — (╯°□°）╯︵ ┻━┻"),
+                    ("/upgraderoom ", "/upgraderoom <version> — Upgrade room"),
+                    ("/devtools", "/devtools — Open Room DevTools"),
+                ]
+            } else {
+                &[
+                    ("/me ", "/me <action>"),
+                    ("/nick ", "/nick <name>"),
+                    ("/topic ", "/topic <text>"),
+                    ("/invite ", "/invite <jid>"),
+                    ("/kick ", "/kick <nick>"),
+                    ("/ban ", "/ban <jid>"),
+                    ("/part", "/part — Leave room"),
+                ]
+            };
+            items = cmds
+                .iter()
+                .filter(|(cmd, _)| cmd[1..].starts_with(&prefix))
+                .take(10)
+                .map(|(cmd, desc)| (desc.to_string(), cmd.to_string()))
                 .collect();
         } else if word.starts_with('@')
             && let Some(ref chat) = *self.chat.borrow()
@@ -949,6 +1132,7 @@ impl Composer {
 
     pub fn start_reply(&self, msg: &MessageView) {
         *self.editing.borrow_mut() = None;
+        *self.thread_root_id.borrow_mut() = None;
         *self.reply_to.borrow_mut() = Some(msg.clone());
         self.banner_icon.set_icon_name(Some("ward-reply-symbolic"));
         let who = if msg.sender_name.is_empty() {
@@ -965,6 +1149,34 @@ impl Composer {
                 .map(|a| a.name.clone())
                 .unwrap_or_default()
         };
+        self.banner_text.set_text(&preview);
+        self.banner_box.remove_css_class("editing");
+        self.banner.set_reveal_child(true);
+        self.update_placeholder(true);
+        self.text_view.grab_focus();
+    }
+
+    pub fn start_thread(&self, msg: &MessageView) {
+        *self.editing.borrow_mut() = None;
+        let root_id = if !msg.row.thread_root_id.is_empty() {
+            msg.row.thread_root_id.clone()
+        } else {
+            msg.row
+                .stanza_id
+                .clone()
+                .or_else(|| msg.row.msg_id.clone())
+                .unwrap_or_default()
+        };
+        *self.thread_root_id.borrow_mut() = (!root_id.is_empty()).then_some(root_id);
+        *self.reply_to.borrow_mut() = Some(msg.clone());
+        self.banner_icon.set_icon_name(Some("ward-reply-symbolic"));
+        let who = if msg.sender_name.is_empty() {
+            &msg.row.sender
+        } else {
+            &msg.sender_name
+        };
+        self.banner_title.set_text(&format!("Reply in thread · {who}"));
+        let preview = msg.row.body.lines().next().unwrap_or("").to_string();
         self.banner_text.set_text(&preview);
         self.banner_box.remove_css_class("editing");
         self.banner.set_reveal_child(true);
@@ -1007,6 +1219,7 @@ impl Composer {
     pub fn cancel(&self, clear_edit_buf: bool) {
         let was_editing = self.editing.borrow().is_some();
         *self.reply_to.borrow_mut() = None;
+        *self.thread_root_id.borrow_mut() = None;
         *self.editing.borrow_mut() = None;
         self.banner.set_reveal_child(false);
         if was_editing && clear_edit_buf {
@@ -1349,7 +1562,11 @@ impl Composer {
             text = stripped.to_string();
         }
 
-        let reply = self.reply_to.borrow_mut().take();
+        let mut reply = self.reply_to.borrow_mut().take();
+        let thread_root = self.thread_root_id.borrow_mut().take();
+        if let (Some(r), Some(tr)) = (reply.as_mut(), thread_root.as_ref()) {
+            r.row.thread_root_id = tr.clone();
+        }
         self.cancel(false);
         self.clear();
 
@@ -1357,10 +1574,23 @@ impl Composer {
         let core = Arc::clone(&ctx.core);
         ctx.spawn_bg_res(
             async move {
-                core
+                let view = core
                     .messaging
                     .send_text(&chat, &text, reply.as_ref(), silent)
-                    .await
+                    .await?;
+                if let Some(tr) = thread_root
+                    && let Some(mx) = core.backends.get_matrix(chat.row.account_id)
+                    && mx.online()
+                {
+                    let encrypted = core.e2e.method(&chat) == "matrix_e2ee";
+                    let reply_id = reply
+                        .as_ref()
+                        .and_then(|r| r.row.stanza_id.as_deref().or(r.row.msg_id.as_deref()));
+                    let _ = mx
+                        .send_text(&chat, &text, reply_id, Some(&tr), encrypted)
+                        .await;
+                }
+                Ok(view)
             },
             |_| {},
         );
@@ -1814,11 +2044,248 @@ impl Composer {
         }
     }
 
+    fn toggle_voice_recording(self: &Rc<Self>, active: bool) {
+        if let Some(id) = self.voice_timer.borrow_mut().take() {
+            widgets::remove_source(id);
+        }
+        if active {
+            if let Some(rec) = widgets::VoiceRecorder::start() {
+                *self.voice_recorder.borrow_mut() = Some(rec);
+                self.voice_button.add_css_class("destructive-action");
+                self.voice_button.set_tooltip_text(Some("Stop & send voice message (0s)"));
+                let vb_w = self.voice_button.downgrade();
+                let rec_rc = Rc::clone(&self.voice_recorder);
+                let id = glib::timeout_add_local(Duration::from_secs(1), move || {
+                    if let (Some(vb), Some(r)) = (vb_w.upgrade(), rec_rc.borrow().as_ref()) {
+                        vb.set_tooltip_text(Some(&format!(
+                            "Recording voice… {}s (click to send)",
+                            r.elapsed_secs()
+                        )));
+                        glib::ControlFlow::Continue
+                    } else {
+                        glib::ControlFlow::Break
+                    }
+                });
+                *self.voice_timer.borrow_mut() = Some(id);
+            } else {
+                self.voice_button.set_active(false);
+                self.ctx.toast("No audio recorder found (install pw-record, parecord, or arecord)");
+            }
+        } else {
+            self.voice_button.remove_css_class("destructive-action");
+            self.voice_button.set_tooltip_text(Some("Record voice message"));
+            if let Some(rec) = self.voice_recorder.borrow_mut().take()
+                && let Some((path, _secs)) = rec.stop_and_save()
+            {
+                self.send_files_now(vec![path], "");
+            }
+        }
+    }
+
+    fn send_sticker_url(self: &Rc<Self>, body: &str, mxc_url: &str, mime: Option<&str>) {
+        let Some(chat) = self.chat.borrow().clone() else {
+            return;
+        };
+        let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id) else {
+            return;
+        };
+        let body_s = body.to_string();
+        let url_s = mxc_url.to_string();
+        let mime_s = mime.map(ToOwned::to_owned);
+        let ctx = Arc::clone(&self.ctx);
+        let c2 = Arc::clone(&ctx);
+        ctx.spawn_bg(
+            async move {
+                let info = ward_matrix::types::MediaInfo {
+                    mimetype: mime_s,
+                    ..Default::default()
+                };
+                mx.send_sticker(&chat, &body_s, Some(&url_s), None, &info, false)
+                    .await
+                    .map_err(|e| format!("Sticker send failed: {e}"))
+            },
+            move |res| {
+                if let Err(msg) = res {
+                    c2.toast(&msg);
+                }
+            },
+        );
+    }
+
+    fn show_create_poll_dialog(self: &Rc<Self>) {
+        let Some(chat) = self.chat.borrow().clone() else {
+            return;
+        };
+        let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id) else {
+            return;
+        };
+        let win = self.root.root().and_downcast::<gtk::Window>();
+        let dlg = adw::AlertDialog::builder()
+            .heading("Create Poll")
+            .body("Ask a question and provide up to 6 options.")
+            .build();
+        dlg.add_response("cancel", "Cancel");
+        dlg.add_response("create", "Create Poll");
+        dlg.set_response_appearance("create", adw::ResponseAppearance::Suggested);
+        dlg.set_default_response(Some("create"));
+
+        let box_v = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .build();
+        let question_e = gtk::Entry::builder()
+            .placeholder_text("Poll question…")
+            .build();
+        box_v.append(&question_e);
+
+        let opt_entries: Vec<gtk::Entry> = (1..=4)
+            .map(|idx| {
+                let e = gtk::Entry::builder()
+                    .placeholder_text(&format!("Option {idx}"))
+                    .build();
+                box_v.append(&e);
+                e
+            })
+            .collect();
+
+        let disclosed_sw = gtk::CheckButton::builder()
+            .label("Show live results (disclosed)")
+            .active(true)
+            .build();
+        box_v.append(&disclosed_sw);
+        dlg.set_extra_child(Some(&box_v));
+
+        let ctx = Arc::clone(&self.ctx);
+        dlg.connect_response(None, move |_, resp| {
+            if resp != "create" {
+                return;
+            }
+            let question = question_e.text().trim().to_string();
+            if question.is_empty() {
+                return;
+            }
+            let answers: Vec<(String, String)> = opt_entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| {
+                    let t = e.text().trim().to_string();
+                    (!t.is_empty()).then(|| (format!("opt_{i}"), t))
+                })
+                .collect();
+            if answers.len() < 2 {
+                ctx.toast("Enter at least 2 poll options");
+                return;
+            }
+            let disclosed = disclosed_sw.is_active();
+            let mx_c = Arc::clone(&mx);
+            let ch = chat.clone();
+            let ctx2 = Arc::clone(&ctx);
+            ctx.spawn_bg(
+                async move {
+                    mx_c.send_poll_start(&ch, &question, &answers, disclosed, 1, false)
+                        .await
+                        .map_err(|e| format!("Poll failed: {e}"))
+                },
+                move |res| {
+                    if let Err(msg) = res {
+                        ctx2.toast(&msg);
+                    }
+                },
+            );
+        });
+        dlg.present(win.as_ref());
+    }
+
+    fn show_location_dialog(self: &Rc<Self>) {
+        let Some(chat) = self.chat.borrow().clone() else {
+            return;
+        };
+        let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id) else {
+            return;
+        };
+        let win = self.root.root().and_downcast::<gtk::Window>();
+        let dlg = adw::AlertDialog::builder()
+            .heading("Share Location")
+            .body("Enter latitude, longitude, and optional description.")
+            .build();
+        dlg.add_response("cancel", "Cancel");
+        dlg.add_response("send", "Share Location");
+        dlg.set_response_appearance("send", adw::ResponseAppearance::Suggested);
+        dlg.set_default_response(Some("send"));
+
+        let box_v = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .build();
+        let lat_e = gtk::Entry::builder()
+            .placeholder_text("Latitude (e.g. 37.7749)")
+            .build();
+        let lon_e = gtk::Entry::builder()
+            .placeholder_text("Longitude (e.g. -122.4194)")
+            .build();
+        let desc_e = gtk::Entry::builder()
+            .placeholder_text("Description (optional)")
+            .build();
+        box_v.append(&lat_e);
+        box_v.append(&lon_e);
+        box_v.append(&desc_e);
+        dlg.set_extra_child(Some(&box_v));
+
+        let ctx = Arc::clone(&self.ctx);
+        dlg.connect_response(None, move |_, resp| {
+            if resp != "send" {
+                return;
+            }
+            let Ok(lat) = lat_e.text().trim().parse::<f64>() else {
+                ctx.toast("Invalid latitude");
+                return;
+            };
+            let Ok(lon) = lon_e.text().trim().parse::<f64>() else {
+                ctx.toast("Invalid longitude");
+                return;
+            };
+            let desc = desc_e.text().trim().to_string();
+            let body = if desc.is_empty() {
+                format!("geo:{lat},{lon}")
+            } else {
+                format!("{desc} (geo:{lat},{lon})")
+            };
+            let mx_c = Arc::clone(&mx);
+            let ch = chat.clone();
+            let ctx2 = Arc::clone(&ctx);
+            ctx.spawn_bg(
+                async move {
+                    let desc_opt = (!desc.is_empty()).then_some(desc.as_str());
+                    mx_c.send_location(&ch, &body, lat, lon, None, desc_opt, false)
+                        .await
+                        .map_err(|e| format!("Location send failed: {e}"))
+                },
+                move |res| {
+                    if let Err(msg) = res {
+                        ctx2.toast(&msg);
+                    }
+                },
+            );
+        });
+        dlg.present(win.as_ref());
+    }
+
     fn run_command(&self, chat: &ChatRuntime, text: &str) -> bool {
         let rest = &text[1..];
         let (name_raw, arg_raw) = rest.split_once(' ').unwrap_or((rest, ""));
         let name = name_raw.to_ascii_lowercase();
         let arg = arg_raw.trim();
+
+        let is_matrix = self
+            .ctx
+            .core
+            .accounts
+            .get(chat.row.account_id)
+            .is_some_and(|a| a.row.protocol == Protocol::Matrix);
+
+        if is_matrix {
+            return self.run_matrix_command(chat, &name, arg);
+        }
 
         match name.as_str() {
             "nick" | "topic" | "invite" | "kick" | "ban" | "part" => {
@@ -1907,6 +2374,300 @@ impl Composer {
             _ => {
                 self.ctx.toast(&format!("Usage: /{name} …"));
             }
+        }
+        true
+    }
+
+    fn run_matrix_command(&self, chat: &ChatRuntime, name: &str, arg: &str) -> bool {
+        if name == "devtools" {
+            let _ = self.root.activate_action("chat.devtools", None);
+            return true;
+        }
+        let Some(mx) = self.ctx.core.backends.get_matrix(chat.row.account_id) else {
+            self.ctx.toast("Matrix session not connected");
+            return true;
+        };
+        let room_id = chat.row.jid.clone();
+        let ctx = Arc::clone(&self.ctx);
+        let core = Arc::clone(&ctx.core);
+        let ch = chat.clone();
+
+        match name {
+            "me" if !arg.is_empty() => {
+                let body = format!("/me {arg}");
+                ctx.spawn_bg_res(
+                    async move { core.messaging.send_text(&ch, &body, None, false).await },
+                    |_| {},
+                );
+            }
+            "nick" | "myroomnick" if !arg.is_empty() => {
+                let nick = arg.to_string();
+                let c2 = Arc::clone(&ctx);
+                ctx.spawn_bg(
+                    async move {
+                        let res = mx
+                            .set_room_member_profile(&room_id, Some(&nick), None)
+                            .await;
+                        (res, nick)
+                    },
+                    move |(res, nick)| match res {
+                        Ok(_) => c2.toast(&format!("Room nickname set to {nick}")),
+                        Err(e) => c2.toast(&format!("Failed: {e}")),
+                    },
+                );
+            }
+            "roomname" if !arg.is_empty() => {
+                let rname = arg.to_string();
+                ctx.spawn_bg_res(async move { mx.set_room_name(&room_id, &rname).await }, |_| {});
+            }
+            "topic" => {
+                let topic = arg.to_string();
+                ctx.spawn_bg_res(async move { mx.set_room_topic(&room_id, &topic).await }, |_| {});
+            }
+            "invite" if !arg.is_empty() => {
+                let uid = arg.split_whitespace().next().unwrap_or("").to_string();
+                let c2 = Arc::clone(&ctx);
+                ctx.spawn_bg(
+                    async move {
+                        let res = mx.invite_user(&room_id, &uid).await;
+                        (res, uid)
+                    },
+                    move |(res, uid)| match res {
+                        Ok(_) => c2.toast(&format!("Invited {uid}")),
+                        Err(e) => c2.toast(&format!("Invite failed: {e}")),
+                    },
+                );
+            }
+            "join" if !arg.is_empty() => {
+                let target = arg.split_whitespace().next().unwrap_or("").to_string();
+                let c2 = Arc::clone(&ctx);
+                ctx.spawn_bg(
+                    async move { mx.join_room(&target).await },
+                    move |res| match res {
+                        Ok(rid) => c2.toast(&format!("Joined {rid}")),
+                        Err(e) => c2.toast(&format!("Join failed: {e}")),
+                    },
+                );
+            }
+            "part" => {
+                let close_cb = Rc::clone(&self.callbacks.close_chat);
+                ctx.spawn_bg(
+                    async move { mx.leave_room(&room_id).await.is_ok() },
+                    move |ok| {
+                        if ok {
+                            close_cb();
+                        }
+                    },
+                );
+            }
+            "kick" if !arg.is_empty() => {
+                let (uid, reason) = arg.split_once(' ').unwrap_or((arg, ""));
+                let uid_s = uid.trim().to_string();
+                let reason_s = reason.trim().to_string();
+                ctx.spawn_detached(async move {
+                    let r = (!reason_s.is_empty()).then_some(reason_s.as_str());
+                    let _ = mx.kick_user(&room_id, &uid_s, r).await;
+                });
+            }
+            "ban" if !arg.is_empty() => {
+                let (uid, reason) = arg.split_once(' ').unwrap_or((arg, ""));
+                let uid_s = uid.trim().to_string();
+                let reason_s = reason.trim().to_string();
+                ctx.spawn_detached(async move {
+                    let r = (!reason_s.is_empty()).then_some(reason_s.as_str());
+                    let _ = mx.ban_user(&room_id, &uid_s, r).await;
+                });
+            }
+            "unban" if !arg.is_empty() => {
+                let uid = arg.split_whitespace().next().unwrap_or("").to_string();
+                ctx.spawn_detached(async move {
+                    if let Ok(client) = mx.require_client() {
+                        let _ = ward_matrix::rooms::unban_user(&client.http, &room_id, &uid).await;
+                    }
+                });
+            }
+            "op" if !arg.is_empty() => {
+                let mut parts = arg.split_whitespace();
+                let uid = parts.next().unwrap_or("").to_string();
+                let level: i64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(50);
+                ctx.spawn_detached(async move {
+                    let _ = mx
+                        .update_power_levels(&room_id, |pl| {
+                            pl["users"][&uid] = serde_json::json!(level);
+                        })
+                        .await;
+                });
+            }
+            "deop" if !arg.is_empty() => {
+                let uid = arg.split_whitespace().next().unwrap_or("").to_string();
+                ctx.spawn_detached(async move {
+                    let _ = mx
+                        .update_power_levels(&room_id, |pl| {
+                            pl["users"][&uid] = serde_json::json!(0);
+                        })
+                        .await;
+                });
+            }
+            "ignore" if !arg.is_empty() => {
+                let uid = arg.split_whitespace().next().unwrap_or("").to_string();
+                let c2 = Arc::clone(&ctx);
+                ctx.spawn_bg(
+                    async move {
+                        let mut list = mx.get_ignored_users().await.unwrap_or_default();
+                        if !list.contains(&uid) {
+                            list.push(uid.clone());
+                            if mx.set_ignored_users(&list).await.is_ok() {
+                                return Some(uid);
+                            }
+                        }
+                        None
+                    },
+                    move |ignored| {
+                        if let Some(u) = ignored {
+                            c2.toast(&format!("Ignored {u}"));
+                        }
+                    },
+                );
+            }
+            "unignore" if !arg.is_empty() => {
+                let uid = arg.split_whitespace().next().unwrap_or("").to_string();
+                let c2 = Arc::clone(&ctx);
+                ctx.spawn_bg(
+                    async move {
+                        let mut list = mx.get_ignored_users().await.unwrap_or_default();
+                        list.retain(|u| u != &uid);
+                        mx.set_ignored_users(&list).await.is_ok().then_some(uid)
+                    },
+                    move |unignored| {
+                        if let Some(u) = unignored {
+                            c2.toast(&format!("Unignored {u}"));
+                        }
+                    },
+                );
+            }
+            "spoiler" if !arg.is_empty() => {
+                let body = format!("||{arg}||");
+                ctx.spawn_bg_res(
+                    async move { core.messaging.send_text(&ch, &body, None, false).await },
+                    |_| {},
+                );
+            }
+            "plain" if !arg.is_empty() => {
+                let body = arg.to_string();
+                ctx.spawn_detached(async move {
+                    let _ = mx.send_text(&ch, &body, None, None, false).await;
+                });
+            }
+            "html" if !arg.is_empty() => {
+                let html_body = arg.to_string();
+                let plain = arg.to_string();
+                ctx.spawn_detached(async move {
+                    if let Ok(client) = mx.require_client()
+                        && !mx.is_room_encrypted(&ch).await
+                    {
+                        let content = serde_json::json!({
+                            "msgtype": "m.text",
+                            "body": plain,
+                            "format": "org.matrix.custom.html",
+                            "formatted_body": html_body,
+                        });
+                        let _ = ward_matrix::messaging::send_room_event(
+                            &client.http,
+                            &room_id,
+                            "m.room.message",
+                            &content,
+                            false,
+                            None,
+                        )
+                        .await;
+                    } else {
+                        let _ = mx.send_text(&ch, &plain, None, None, false).await;
+                    }
+                });
+            }
+            "rainbow" if !arg.is_empty() => {
+                const PALETTE: &[&str] = &[
+                    "#ff4b4b", "#ff9f43", "#feca57", "#1dd1a1", "#48dbfb", "#5f27cd",
+                ];
+                let mut html = String::new();
+                for (i, ch_c) in arg.chars().enumerate() {
+                    let col = PALETTE[i % PALETTE.len()];
+                    html.push_str(&format!("<font color=\"{col}\">{ch_c}</font>"));
+                }
+                let plain = arg.to_string();
+                ctx.spawn_detached(async move {
+                    if let Ok(client) = mx.require_client()
+                        && !mx.is_room_encrypted(&ch).await
+                    {
+                        let content = serde_json::json!({
+                            "msgtype": "m.text",
+                            "body": plain,
+                            "format": "org.matrix.custom.html",
+                            "formatted_body": html,
+                        });
+                        let _ = ward_matrix::messaging::send_room_event(
+                            &client.http,
+                            &room_id,
+                            "m.room.message",
+                            &content,
+                            false,
+                            None,
+                        )
+                        .await;
+                    } else {
+                        let _ = mx.send_text(&ch, &plain, None, None, false).await;
+                    }
+                });
+            }
+            "shrug" => {
+                let body = if arg.is_empty() {
+                    "¯\\_(ツ)_/¯".to_string()
+                } else {
+                    format!("{arg} ¯\\_(ツ)_/¯")
+                };
+                ctx.spawn_bg_res(
+                    async move { core.messaging.send_text(&ch, &body, None, false).await },
+                    |_| {},
+                );
+            }
+            "tableflip" => {
+                let body = if arg.is_empty() {
+                    "(╯°□°）╯︵ ┻━┻".to_string()
+                } else {
+                    format!("{arg} (╯°□°）╯︵ ┻━┻")
+                };
+                ctx.spawn_bg_res(
+                    async move { core.messaging.send_text(&ch, &body, None, false).await },
+                    |_| {},
+                );
+            }
+            "upgraderoom" if !arg.is_empty() => {
+                let ver = arg.split_whitespace().next().unwrap_or("").to_string();
+                let c2 = Arc::clone(&ctx);
+                ctx.spawn_bg(
+                    async move {
+                        if let Ok(client) = mx.require_client() {
+                            Some(
+                                ward_matrix::rooms::upgrade_room(&client.http, &room_id, &ver)
+                                    .await,
+                            )
+                        } else {
+                            None
+                        }
+                    },
+                    move |res| match res {
+                        Some(Ok(new_rid)) => c2.toast(&format!("Room upgraded to {new_rid}")),
+                        Some(Err(e)) => c2.toast(&format!("Upgrade failed: {e}")),
+                        None => {}
+                    },
+                );
+            }
+            "me" | "nick" | "myroomnick" | "roomname" | "invite" | "join" | "kick" | "ban"
+            | "unban" | "op" | "deop" | "ignore" | "unignore" | "spoiler" | "plain" | "html"
+            | "rainbow" | "upgraderoom" => {
+                self.ctx.toast(&format!("Usage: /{name} <args>"));
+            }
+            _ => return false,
         }
         true
     }

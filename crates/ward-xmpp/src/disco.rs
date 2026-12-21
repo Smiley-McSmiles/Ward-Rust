@@ -173,15 +173,22 @@ pub fn parse_items(iq_result: &Element) -> Vec<DiscoItem> {
 pub fn caps_hash(info: &DiscoInfo) -> String {
     let mut s = String::new();
 
-    let mut ids: Vec<String> = info
+    // XEP-0115 §5.1 step 3: sort identities by category, then type, then xml:lang, then name.
+    let mut ids: Vec<(&str, &str, &str, &str)> = info
         .identities
         .iter()
-        .map(|i| format!("{}/{}/{}/{}", i.category, i.kind, i.lang, i.name))
+        .map(|i| (i.category.as_str(), i.kind.as_str(), i.lang.as_str(), i.name.as_str()))
         .collect();
-    ids.sort();
+    ids.sort_unstable();
     ids.dedup();
-    for id in ids {
-        s.push_str(&id);
+    for (category, kind, lang, name) in ids {
+        s.push_str(category);
+        s.push('/');
+        s.push_str(kind);
+        s.push('/');
+        s.push_str(lang);
+        s.push('/');
+        s.push_str(name);
         s.push('<');
     }
 

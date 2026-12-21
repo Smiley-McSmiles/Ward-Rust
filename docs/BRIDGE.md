@@ -1,6 +1,6 @@
 # Headless Bot Bridge & MCP Guide
 
-Ward can run without GTK as a headless XMPP daemon (`--headless`), expose a stdio MCP server (`--mcp`) and JSON Unix socket API (`--api`), and bridge encrypted (PQ / OMEMO 2 / OMEMO) or plain XMPP chats to AI coding harnesses (`--bridge`).
+Ward can run without GTK as a headless XMPP and Matrix daemon (`--headless`), expose a stdio MCP server (`--mcp`) and JSON Unix socket API (`--api`), and bridge encrypted (PQ / OMEMO 2 / OMEMO on XMPP; Olm / Megolm on Matrix) or plain chats to AI coding harnesses (`--bridge`).
 
 See [Agent Skill (`docs/agent/SKILL.md`)](agent/SKILL.md) for the MCP tool instructions you can drop into an agent's skill/prompt, and [`examples/agents/`](../examples/agents/) for ready-to-use OpenCode agent definitions (`ward-admin.md`, `ward-guest.md`, `ward-ops.md`).
 
@@ -14,10 +14,14 @@ Create a dedicated system user (`UID < 1000`, `nologin` shell so it stays hidden
 sudo useradd -r -m -d /var/lib/bot-ward -s /usr/sbin/nologin bot-ward
 ```
 
-Install your chosen harness binary into a shared path (such as `/usr/local/bin/`), then configure Ward's isolated profile as that user:
+Install your chosen harness binary into a shared path (such as `/usr/local/bin/`), then configure Ward's isolated profile as that user (XMPP or Matrix):
 
 ```sh
+# XMPP bot
 sudo bash -c 'cd /var/lib/bot-ward && exec runuser -u bot-ward -- env -i HOME=/var/lib/bot-ward PATH=/usr/local/bin:/usr/bin:/bin ward --profile bot --setup-agent --jid bot@example.org --owner you@example.org --harness opencode'
+
+# Matrix bot
+sudo bash -c 'cd /var/lib/bot-ward && exec runuser -u bot-ward -- env -i HOME=/var/lib/bot-ward PATH=/usr/local/bin:/usr/bin:/bin ward --profile bot --setup-agent --protocol matrix --jid @bot:matrix.org --homeserver https://matrix.org --owner @you:matrix.org --harness opencode'
 ```
 
 *(Running `runuser` from `/var/lib/bot-ward` avoids `PermissionDenied` if your personal home directory is `0700`.)*
@@ -59,7 +63,7 @@ sudo bash -c 'cd /var/lib/bot-ward && exec runuser -u bot-ward -- env -i HOME=/v
 5. **Configure `bridge.toml`** at `/var/lib/bot-ward/.local/share/ward-profiles/bot/config/bridge.toml`:
    ```toml
    [bridge]
-   owners = ["you@example.org"]
+   owners = ["you@example.org", "@you:matrix.org"]
    default_harness = "opencode"
    default_model = "openrouter/deepseek/deepseek-v4.1-flash-1017"
    guest_harness = "opencode"
@@ -175,9 +179,22 @@ In a **direct chat**, commands work bare (`help`, `model ada`) or with `!` (`!mo
 | `thinking [mode]` | admin | List or set thinking mode (`none`, `low`, `medium`, `high`) |
 | `stop` | anyone | Stop the active turn |
 | `new` / `clear` | anyone | Delete the OpenCode `ses_...` session (or bump nonce on other harnesses) and start fresh |
-| `invite <jid> [room]` | admin | Send a contact or room invite |
-| `join <room>` | admin | Join a MUC room |
-| `pending` | admin | List pending contact requests, room invites, and tool clearances |
-| `approve [target]` / `deny [target]` | admin | Approve or deny a pending request |
+| `invite <jid> [room]` | admin | Send a contact/DM or room invite (XMPP JID/MUC or Matrix `@user:server` / `!room:server`) |
+| `join <room>` | admin | Join an XMPP MUC (`room@conference.host`) or Matrix room (`!room:server` / `#alias:server`) |
+| `pending` | admin | List pending contact requests, XMPP/Matrix room invites, and tool clearances |
+| `approve [target]` / `deny [target]` | admin | Approve or deny a pending request or room invite |
+| `keys` / `keys refresh [target]` | admin | Show PQ / OMEMO / Megolm fingerprints, or refresh device keys for a chat or user |
 
 Per-chat selections (`harness`, `provider`, `card`, `model`, `thinking`, `nonce`) are saved in `state/bridge_state.json` and survive service restarts and reboots.
+
+---
+
+## 5. Dual-Protocol API & MCP Extensions
+
+Both `--api` (Unix socket JSON-RPC) and `--mcp` (stdio MCP server) support XMPP and Matrix targets uniformly:
+
+- **Target IDs (`jid`):** Pass an XMPP bare JID (`alex@example.org`, `room@conference.host`), a Matrix user ID (`@alex:matrix.org`), a Matrix room ID (`!room:matrix.org`), or a Matrix room alias (`#fedora:fedoraproject.org`).
+- **Protocol filtering (`list_chats`):** Filter chats with `"protocol": "xmpp"` or `"protocol": "matrix"`, and/or `"account_id": <id>`.
+- **Matrix threads (`send_message`):** Pass `"thread_root_id": "$event_id"` to reply inside a Matrix thread (`m.thread`). Incoming messages from Matrix threads include `thread_root_id`, and bridge replies automatically stay in the originating thread.
+- **Joining rooms (`join_room`):** Admin-only tool/method accepting `"room"` (`!room:server`, `#alias:server`, or `room@conference.host`), optional `"account_id"`, and optional `"via"` homeservers for federated Matrix joins.
+- **History & key sync (`resync_history`):** Triggers XMPP MAM sync and Matrix `/sync` + encrypted Key Backup restore across connected accounts (optionally scoped by `"account_id"`).

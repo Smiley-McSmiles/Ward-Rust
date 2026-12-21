@@ -5,18 +5,18 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/smiley-mcsmiles/Ward-Rust/releases"><img src="https://img.shields.io/badge/version-1.1.5-blue.svg?style=flat-square" alt="Version 1.1.5"></a>
+  <a href="https://github.com/smiley-mcsmiles/Ward-Rust/releases"><img src="https://img.shields.io/badge/version-1.2.0-blue.svg?style=flat-square" alt="Version 1.2.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg?style=flat-square" alt="MIT License"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-2024%20edition-orange.svg?style=flat-square" alt="Rust 2024 Edition"></a>
   <a href="https://gtk.org"><img src="https://img.shields.io/badge/toolkit-GTK4%20%7C%20Libadwaita-red.svg?style=flat-square" alt="GTK4 Libadwaita"></a>
-  <a href="https://xmpp.org"><img src="https://img.shields.io/badge/protocol-XMPP%20%7C%20PQ%20%7C%20OMEMO-purple.svg?style=flat-square" alt="XMPP, PQ and OMEMO"></a>
-  <a href="https://github.com/smiley-mcsmiles/Ward-Rust"><img src="https://img.shields.io/badge/calls-Jingle%20%7C%20str0m%20WebRTC-teal.svg?style=flat-square" alt="Calls: Jingle and str0m WebRTC"></a>
+  <a href="https://xmpp.org"><img src="https://img.shields.io/badge/protocol-XMPP%20%7C%20Matrix%20%7C%20PQ%20%7C%20OMEMO%20%7C%20Megolm-purple.svg?style=flat-square" alt="XMPP, Matrix, PQ, OMEMO and Megolm"></a>
+  <a href="https://github.com/smiley-mcsmiles/Ward-Rust"><img src="https://img.shields.io/badge/calls-Jingle%20%7C%20Matrix%20VoIP%20%7C%20MatrixRTC-teal.svg?style=flat-square" alt="Calls: Jingle, Matrix VoIP and MatrixRTC"></a>
   <a href="https://github.com/smiley-mcsmiles/Ward-Rust"><img src="https://img.shields.io/badge/platform-Linux%20%7C%20BSD-lightgrey.svg?style=flat-square" alt="Linux and the BSDs"></a>
 </p>
 
-<p align="center"><strong>Private messaging on the open XMPP network — native Rust + GTK 4 &amp; Libadwaita, encrypted by default.</strong></p>
+<p align="center"><strong>Private messaging on XMPP and Matrix — native Rust + GTK 4 &amp; Libadwaita, encrypted by default.</strong></p>
 
-**Ward-Rust** is the native Rust rewrite of [Ward](https://github.com/smiley-mcsmiles/Ward): a single fast native binary with **zero Python runtime dependencies** (only GTK 4 and Libadwaita are linked dynamically). Chats are end-to-end encrypted with **Ward PQ** (PQXDH + SPQR) by default, with pure-Rust **OMEMO 2**, **Legacy OMEMO 0.3**, and optional **OpenPGP** built right in. Messages are written in Markdown (with native LaTeX math, clickable task lists, and CSV-exportable tables), and Ward interoperates with Conversations, Monal, Dino, Gajim, Ward-Android, and every other XMPP client on any server, including your own.
+**Ward-Rust** is the active native Rust desktop client (replacing the archived Python [Ward](https://github.com/smiley-mcsmiles/Ward) codebase): a single fast native binary with **zero Python runtime dependencies** (only GTK 4 and Libadwaita are linked dynamically). Run **XMPP** and **Matrix** accounts side-by-side in one unified client. XMPP chats are end-to-end encrypted with **Ward PQ** (PQXDH + SPQR) by default, with pure-Rust **OMEMO 2**, **Legacy OMEMO 0.3**, and optional **OpenPGP** built in; Matrix chats use pure-Rust **Olm/Megolm** E2EE via `vodozemac` with Cross-Signing, SSSS Recovery Key & Key Backup, and SAS/QR device verification. Messages are written in Markdown (with native LaTeX math, clickable task lists, and CSV-exportable tables), and Ward interoperates with Conversations, Monal, Dino, Gajim, Element, Cinny, Ward-Android, and any XMPP or Matrix homeserver.
 
 Ward-Rust is **100% profile-compatible** with Python Ward: it reads your existing `~/.config/ward` and `~/.local/share/ward` SQLite database, OMEMO/PQ identity keys, and trust decisions seamlessly.
 
@@ -31,16 +31,16 @@ Ward-Rust is **100% profile-compatible** with Python Ward: it reads your existin
 
 ## Features
 
-- **Native Rust, zero Python dependencies.** Single compiled binary linking only against `gtk4` and `libadwaita`. SQLite 3 + FTS5 (`rusqlite`), XMPP + TLS (`tokio-rustls`), DNS SRV (`hickory-resolver`), Ward PQ (`ward_pq`), OMEMO 2 & Legacy OMEMO (`ward-omemo`), WebRTC (`str0m`), Secret Service keyring (`oo7`/`zbus`), Markdown (`pulldown-cmark`), image decoding, and QR generation are all built into the binary.
-- **Encrypted by default.** **Ward PQ** (`urn:ward:pq:0` PQXDH with ML-KEM-1024 + X25519 + Ed25519 and Sparse Post-Quantum Ratchet) is the default primary protocol, falling back cleanly to pure-Rust **OMEMO 2** (XEP-0384 with Stanza Content Encryption) and **Legacy OMEMO 0.3** (`eu.siacs.conversations.axolotl`) when talking to peers without PQ support — with per-chat protocol overrides, automatic session healing, Blind Trust Before Verification (BTBV) or manual trust, QR codes, verification links, new-device banners, device backup/restore, and trust export.
+- **Native Rust, zero Python dependencies.** Single compiled binary linking only against `gtk4` and `libadwaita`. SQLite 3 + FTS5 (`rusqlite`), XMPP + TLS (`tokio-rustls`), Matrix Client-Server + E2EE (`ward-matrix` + `vodozemac`), DNS SRV (`hickory-resolver`), Ward PQ (`ward_pq`), OMEMO 2 & Legacy OMEMO (`ward-omemo`), WebRTC (`str0m`), Secret Service keyring (`oo7`/`zbus`), Markdown (`pulldown-cmark`), image decoding, and QR generation are all built into the binary.
+- **Encrypted by default (XMPP & Matrix).** On XMPP, **Ward PQ** (`urn:ward:pq:0` PQXDH with ML-KEM-1024 + X25519 + Ed25519 and Sparse Post-Quantum Ratchet) is the default primary protocol, falling back cleanly to pure-Rust **OMEMO 2** (XEP-0384 with Stanza Content Encryption) and **Legacy OMEMO 0.3** (`eu.siacs.conversations.axolotl`). On Matrix, Ward implements native **Olm / Megolm** E2EE (`vodozemac`), **Cross-Signing**, **SSSS Recovery Key & encrypted Key Backup**, and **SAS emoji / QR device verification** — alongside per-chat protocol overrides, BTBV or manual trust, new-device banners, device backup/restore, and trust export.
 - **OpenPGP, optional.** XEP-0373/0374 for chats with Gajim's OpenPGP users. Ward shares the GnuPG keyring that [GPGMan](https://github.com/Smiley-McSmiles/GPGMan) manages: pick a key you made there, or import an `.asc` key file.
-- **Rich messages & native LaTeX math.** Markdown rendered into native GTK 4 widgets: syntax-highlighted code blocks with line numbers, wrap toggle and Save/Copy, zebra-striped tables with Save/Copy as CSV, clickable task list checkboxes (synced via XEP-0308), quotes, spoilers, mentions, emoji, and native inline (`$...$`, `\(...\)`) and display (`$$...$$`, `\[...\]`) LaTeX math rendering.
-- **Modern messaging UX.** Bubbles (default), Cozy, and Compact layouts with encryption-coded bubble colors (blue for Ward PQ, green for OMEMO, red for unencrypted), replies, reactions, edits with history, delete for everyone, delivery and read receipts synced across devices, typing notifications, **Silent Send** and **Scheduled Send**, **Saved Messages** (Note to self, `Ctrl+Shift+S`), drafts, encrypted files and images, full-text search, message requests, blocking, and spam reports.
-- **Audio and video calls.** Jingle + ICE + DTLS-SRTP via pure-Rust `str0m` WebRTC with STUN/TURN from your server (XEP-0215), interoperable with Conversations, Dino, Gajim, and Ward.
-- **Groups and channels.** Private groups and public channels with presets, invites, members panel, roles and moderation, group settings, bookmarks with autojoin, and public channel search.
-- **Several accounts & server administration.** Multiple accounts with per-account colors, certificate pinning for self-hosted servers, proxies and Tor, in-band registration, ad-hoc server commands, invite links, XML console, and service discovery browser.
-- **Headless mode, MCP server & AI bridge (optional).** Run Ward without GTK (`--headless`), expose encrypted XMPP messaging over stdio MCP (`--mcp`) or a local JSON API (`--api`), and bridge chats to AI coding harnesses (`agy`, `opencode`, `claude`, `codex`, `openclaw`, `hermes`) with per-chat isolated workspaces and sandboxed `systemd` units.
-- **A good desktop citizen.** Adaptive from phones to wide screens, background mode, unread badge, StatusNotifierItem tray icon, `xmpp:` link handling, and deep searchable preferences.
+- **Rich messages & native LaTeX math.** Markdown rendered into native GTK 4 widgets: syntax-highlighted code blocks with line numbers, wrap toggle and Save/Copy, zebra-striped tables with Save/Copy as CSV, clickable task list checkboxes (synced via XEP-0308), quotes, **Matrix threads**, **polls**, **spoilers**, mentions, emoji, **Authenticated Media**, and native inline (`$...$`, `\(...\)`) and display (`$$...$$`, `\[...\]`) LaTeX math rendering.
+- **Modern messaging UX.** Bubbles (default), Cozy, and Compact layouts with encryption-coded bubble colors (blue for Ward PQ and encrypted Matrix / Megolm, green for XMPP OMEMO, red for unencrypted), replies, reactions, edits with history, delete for everyone, delivery and read receipts synced across devices, typing notifications, **Silent Send** and **Scheduled Send**, **Saved Messages** (Note to self, `Ctrl+Shift+S`), drafts, encrypted files and images, full-text search, message requests, blocking, and spam reports.
+- **Audio and video calls.** Jingle + ICE + DTLS-SRTP (XMPP) and **Matrix VoIP v1** + **MatrixRTC / LiveKit SFU** group calls via pure-Rust `str0m` WebRTC with STUN/TURN from your server, interoperable with Conversations, Dino, Gajim, Element, and Ward.
+- **Groups, channels, Spaces & Element parity.** XMPP private groups and public channels plus Matrix rooms and **Spaces** ("Groups & Spaces" sidebar section) with presets, invites, populated members panels with right-click moderation/PM/mention/invite actions, **Threads**, **Polls**, **Pinned Messages**, **Power Levels**, **Room Inspector**, **Matrix DevTools**, **Spoilers**, **Stickers**, **Locations**, **Custom Emotes**, **Room Tags & Unread Markers**, **Server ACLs**, and public directory / federated room search.
+- **Several accounts & server administration.** Simultaneous XMPP and Matrix accounts with custom per-account colors, custom Matrix Account Settings, OIDC / MAS (MSC3861) refresh-token rotation & in-place re-authentication, unverified login alerts, certificate pinning for self-hosted servers, proxies and Tor, in-band registration, XMPP ad-hoc server commands & XML console, **Matrix Server Administration** (Synapse Admin API & Conduwuit/Tuwunel `#admins:` rooms), invite links, and service discovery browser.
+- **Headless mode, MCP server & AI bridge (optional).** Run Ward without GTK (`--headless`), expose dual-protocol XMPP + Matrix messaging over stdio MCP (`--mcp`) or a local JSON API (`--api`), and bridge chats to AI coding harnesses (`agy`, `opencode`, `claude`, `codex`, `openclaw`, `hermes`) with per-chat isolated workspaces and sandboxed `systemd` units.
+- **A good desktop citizen.** Adaptive from phones to wide screens, background mode, unread badge, StatusNotifierItem tray icon, `xmpp:` and `matrix:` / `matrix.to` link handling, and deep searchable preferences.
 
 ## Install
 
@@ -48,10 +48,11 @@ Ward-Rust runs on any Linux distribution and on FreeBSD, OpenBSD, and NetBSD wit
 
 | System | How |
 | --- | --- |
-| Debian 13+, Ubuntu 24.04+, Mint 22+, Pop!_OS | `sudo apt install ./ward_1.1.5_amd64.deb` |
-| Fedora 40+, RHEL 10, openSUSE | `sudo dnf install ./ward-1.1.5-1.x86_64.rpm` (`zypper install` on openSUSE) |
-| Arch, Manjaro, EndeavourOS | `sudo pacman -U ward-1.1.5-1-x86_64.pkg.tar.xz`, or the `PKGBUILD` in `dist/recipes/arch/` |
-| Flatpak | `flatpak install --user ward-1.1.5.flatpak` (or build from `packaging/flatpak/`) |
+| Debian 13+, Ubuntu 24.04+, Mint 22+, Pop!_OS | `sudo apt install ./ward_1.2.0_amd64.deb` |
+| Fedora 40+, RHEL 10, openSUSE | `sudo dnf install ./ward-1.2.0-1.x86_64.rpm` (`zypper install` on openSUSE) |
+| Arch, Manjaro, EndeavourOS | `sudo pacman -U ward-1.2.0-1-x86_64.pkg.tar.xz`, or the `PKGBUILD` in `dist/recipes/arch/` |
+| Flatpak | `flatpak install --user ward-1.2.0.flatpak` (or build from `packaging/flatpak/`) |
+| AppImage | `chmod +x ward-1.2.0-x86_64.AppImage && ./ward-1.2.0-x86_64.AppImage` |
 | Void | `./package.sh void` (`xbps-install -R dist ward`), or `dist/recipes/void/template` |
 | Alpine, postmarketOS | `dist/recipes/alpine/APKBUILD` (`abuild -r`) |
 | Gentoo | `dist/recipes/gentoo/net-im/ward/` in a local overlay |
@@ -122,6 +123,18 @@ Everything works from the keyboard; **Ctrl+?** or **F1** lists every shortcut.
 | `Ctrl+W` | Close window (Ward stays connected in background) |
 | `Ctrl+Q` | Quit Ward completely |
 
+## Matrix Setup
+
+Ward supports Matrix alongside XMPP in the same client and database:
+
+- **Sign in:** Add a Matrix account under **Preferences > Accounts > Add Account** (or the welcome wizard) using either **Password** (`m.login.password`) or **OIDC / MAS Browser SSO** (MSC3861 / OAuth 2.0) with automatic `.well-known/matrix/client` homeserver discovery.
+- **Recovery Key & device verification:** Enter your SSSS **Recovery Key** (or generate one) in Account / Encryption settings to unlock encrypted **Key Backup**, bootstrap **Cross-Signing**, and verify sessions with **SAS emoji** or **QR code** comparison.
+- **Federated rooms & Spaces:** Press `Ctrl+J` to join any room or Space by ID or alias (for example `#fedora:fedoraproject.org`), or browse public directories and Spaces in the **Groups & Spaces** sidebar section.
+- **Headless Matrix bot:** Configure an isolated Matrix agent account with:
+  ```sh
+  ward --profile bot --setup-agent --protocol matrix --jid @bot:matrix.org --homeserver https://matrix.org --owner @you:matrix.org
+  ```
+
 ## OpenPGP and GPGMan
 
 Turn OpenPGP on under Preferences > Encryption. With **Share GPGMan's keyring** enabled (default), Ward uses the `gpg` binary and GnuPG home directory configured in [GPGMan](https://github.com/Smiley-McSmiles/GPGMan), so keys created or imported in GPGMan appear in Ward and vice versa. Passphrases are always prompted by `gpg-agent`, never by Ward.
@@ -163,7 +176,7 @@ Run the workspace test suite:
 cargo test --workspace
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the workspace crate layout (`ward-pq`, `ward-omemo`, `ward-xmpp`, `ward-storage`, `ward-markup`, `ward-calls`, `ward-core`, `ward-bridge`, `ward-gtk`) and design details.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the workspace crate layout (`ward-pq`, `ward-omemo`, `ward-xmpp`, `ward-matrix`, `ward-storage`, `ward-markup`, `ward-calls`, `ward-core`, `ward-bridge`, `ward-gtk`) and design details.
 
 ## Packaging
 

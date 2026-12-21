@@ -2,13 +2,14 @@
 //! XEP-0447 SFS / XEP-0066 OOB, auto-downloads, thumbnails, and cache management.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use aes_gcm::aes::cipher::consts::U16;
+use aes_gcm::{Aes256Gcm, AesGcm, Nonce};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use ward_storage::{AttachmentRow, NewAttachment};
@@ -20,7 +21,9 @@ use crate::disco::DiscoService;
 use crate::http::{HttpRequestOptions, Transfer};
 use crate::images;
 use crate::i18n::tr;
-use crate::models::{ChatRuntime, CoreError, CoreEvent, MessageView, Result};
+use crate::models::{
+    ChatRuntime, CoreError, CoreEvent, MessageView, NewMessage, Result, message_status,
+};
 use crate::session::AccountSession;
 use crate::util::is_under_dir;
 
@@ -46,22 +49,42 @@ pub fn encrypt_file(src: &Path, dst: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((key.to_vec(), iv.to_vec()))
 }
 
+type Aes256GcmIv16 = AesGcm<aes_gcm::aes::Aes256, U16>;
+
 /// Decrypt an AES-256-GCM file (`ciphertext || 16-byte tag`) into `dst` atomically via `.part`.
+///
+/// Supports both standard 12-byte (96-bit) and legacy 16-byte (128-bit) XEP-0454 IVs.
 pub fn decrypt_file(src: &Path, dst: &Path, key: &[u8], iv: &[u8]) -> Result<()> {
-    if key.len() != 32 || iv.len() != 12 {
+    if key.len() != 32 || !matches!(iv.len(), 12 | 16) {
         return Err(CoreError::Other("invalid AES-GCM key/IV length".into()));
     }
     let data = std::fs::read(src).map_err(|e| CoreError::Other(e.to_string()))?;
     if data.len() < TAG_LEN {
         return Err(CoreError::Other("encrypted file too short".into()));
     }
-    let iv_arr: [u8; 12] = iv
-        .try_into()
-        .map_err(|_| CoreError::Other("invalid AES-GCM IV".into()))?;
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| CoreError::Other(e.to_string()))?;
-    let plaintext = cipher
-        .decrypt(&Nonce::from(iv_arr), data.as_slice())
-        .map_err(|_| CoreError::Other("AES-GCM authentication failed".into()))?;
+    let plaintext = match iv.len() {
+        12 => {
+            let iv_arr: [u8; 12] = iv
+                .try_into()
+                .map_err(|_| CoreError::Other("invalid AES-GCM IV".into()))?;
+            let cipher =
+                Aes256Gcm::new_from_slice(key).map_err(|e| CoreError::Other(e.to_string()))?;
+            cipher
+                .decrypt(&Nonce::from(iv_arr), data.as_slice())
+                .map_err(|_| CoreError::Other("AES-GCM authentication failed".into()))?
+        }
+        16 => {
+            let iv_arr: [u8; 16] = iv
+                .try_into()
+                .map_err(|_| CoreError::Other("invalid AES-GCM IV".into()))?;
+            let cipher =
+                Aes256GcmIv16::new_from_slice(key).map_err(|e| CoreError::Other(e.to_string()))?;
+            cipher
+                .decrypt(&Nonce::from(iv_arr), data.as_slice())
+                .map_err(|_| CoreError::Other("AES-GCM authentication failed".into()))?
+        }
+        _ => unreachable!(),
+    };
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| CoreError::Other(e.to_string()))?;
     }
@@ -248,10 +271,51 @@ impl Files {
             .chats
             .get(chat.row.id)
             .unwrap_or_else(|| chat.clone());
+        if let Some(mx) = core.backends.get_matrix(chat.row.account_id) {
+            if !mx.online() {
+                return Err(CoreError::NotConnected("account offline".into()));
+            }
+            let encrypted = core.e2e.method(chat) == "matrix_e2ee";
+            let ev_id = mx.send_file(chat, file_path, caption, encrypted).await?;
+            let nm = NewMessage {
+                chat_id: chat.row.id,
+                stanza_id: Some(ev_id.clone()),
+                msg_id: Some(ev_id),
+                sender: core
+                    .accounts
+                    .get(chat.row.account_id)
+                    .map(|a| a.row.jid)
+                    .unwrap_or_default(),
+                direction: 1,
+                timestamp: ward_storage::util::now_ms(),
+                body: caption.to_string(),
+                kind: if caption.is_empty() { "file" } else { "text" }.to_string(),
+                encryption: if encrypted { "matrix_e2ee" } else { "" }.to_string(),
+                status: message_status::SENT,
+                ..Default::default()
+            };
+            let row = core
+                .db
+                .run(move |db| db.insert_message(&nm, &[], None))
+                .await?;
+            let view = core
+                .chats
+                .reload_message(chat.row.id, row.id)
+                .await?
+                .ok_or_else(|| CoreError::Other("inserted file message missing".into()))?;
+            core.chats.show_message(chat.row.id, &view).await;
+            return Ok(view);
+        }
         let session = core
             .sessions
             .get(chat.row.account_id)
             .ok_or_else(|| CoreError::NotConnected("account offline".into()))?;
+        if core.e2e.policy(chat) == "always" {
+            let (enc_state, enc_reason) = core.e2e.describe(chat);
+            if enc_state == "blocked" {
+                return Err(CoreError::EncryptionBlocked(enc_reason));
+            }
+        }
 
         let quality = if original_quality {
             "original".to_string()
@@ -444,7 +508,8 @@ impl Files {
             if temp_enc {
                 let _ = std::fs::remove_file(&upload_path);
             }
-            upload_res?;
+            let upload_resp = upload_res?;
+            check_upload_status(upload_resp.status, &upload_resp.body)?;
 
             let share_url = if encrypted {
                 uri::build_aesgcm(&get_url, &aes_iv, &aes_key)
@@ -553,6 +618,31 @@ impl Files {
             return Err(CoreError::Other("download already in progress".into()));
         }
 
+        if att.url.starts_with("mxc://") {
+            let mx = core
+                .backends
+                .get_matrix(account_id)
+                .ok_or_else(|| CoreError::NotConnected("Matrix account offline".into()))?;
+            let dest = core
+                .paths
+                .cache_dir
+                .join("downloads")
+                .join(format!("{}_{}", att.id, safe_name(&att.name)));
+            if let Some(parent) = dest.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let limit = max_bytes.unwrap_or_else(|| self.effective_auto_download_bytes(account_id));
+            let enc_json = (!att.aes_key.is_empty()).then_some(att.aes_key.as_str());
+            mx.download_media(&att.url, &dest, enc_json, limit).await?;
+            let dest_s = dest.to_string_lossy().to_string();
+            let att_id = att.id;
+            let _ = core
+                .db
+                .run(move |db| db.update_attachment_state(att_id, "local", Some(&dest_s)))
+                .await;
+            return Ok(dest);
+        }
+
         let (https_url, parsed_key, parsed_iv) = if att.url.starts_with("aesgcm://") {
             let parsed = uri::parse_aesgcm(&att.url)
                 .ok_or_else(|| CoreError::Other("invalid aesgcm URI".into()))?;
@@ -614,8 +704,8 @@ impl Files {
             .await;
         self.transfers.write().unwrap().remove(&att.id);
 
-        let resp = match dl_res {
-            Ok(r) if r.status < 300 => r,
+        match dl_res {
+            Ok(r) if r.status < 300 => {}
             Ok(r) => {
                 let _ = std::fs::remove_file(&dl_target);
                 let _ = core
@@ -644,8 +734,7 @@ impl Files {
                     .await;
                 return Err(e);
             }
-        };
-        let _ = resp;
+        }
 
         if let (Some(k), Some(iv)) = (parsed_key, parsed_iv) {
             let src = dl_target.clone();
@@ -809,11 +898,30 @@ impl Files {
         }
         freed
     }
+}
 
-    #[allow(dead_code)]
-    fn encode_b64(data: &[u8]) -> String {
-        B64.encode(data)
+fn check_upload_status(status: u16, body: &[u8]) -> Result<()> {
+    if (200..300).contains(&status) {
+        return Ok(());
     }
+    let detail = String::from_utf8_lossy(body);
+    let snippet = detail
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('<'))
+        .unwrap_or("");
+    let msg = if status == 413 {
+        "Upload rejected: file exceeds server or reverse-proxy HTTP size limit (HTTP 413)"
+            .to_string()
+    } else if !snippet.is_empty() {
+        format!(
+            "Upload failed (HTTP {status}): {}",
+            snippet.chars().take(160).collect::<String>()
+        )
+    } else {
+        format!("Upload failed (HTTP {status})")
+    };
+    Err(CoreError::Upload(msg))
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -839,5 +947,52 @@ fn collect_files(dir: &Path, out: &mut Vec<(PathBuf, i64, u64)>) {
                 .unwrap_or(0);
             out.push((path, mtime, meta.len()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_status_accepts_2xx_and_rejects_errors() {
+        assert!(check_upload_status(200, b"").is_ok());
+        assert!(check_upload_status(201, b"").is_ok());
+        assert!(check_upload_status(204, b"").is_ok());
+
+        let err_413 = check_upload_status(413, b"<html><title>413 Request Entity Too Large</title></html>")
+            .unwrap_err()
+            .to_string();
+        assert!(err_413.contains("HTTP 413"), "unexpected 413 message: {err_413}");
+
+        let err_403 = check_upload_status(403, b"Forbidden slot")
+            .unwrap_err()
+            .to_string();
+        assert!(err_403.contains("HTTP 403") && err_403.contains("Forbidden slot"), "unexpected 403 message: {err_403}");
+    }
+
+    #[test]
+    fn decrypt_file_supports_legacy_16_byte_iv_and_rejects_tamper() {
+        let dir = std::env::temp_dir().join(format!("ward-iv16-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let enc_path = dir.join("legacy.enc");
+        let dec_path = dir.join("legacy.txt");
+
+        let key = [0x42u8; 32];
+        let iv = [0x24u8; 16];
+        let plaintext = b"legacy XEP-0454 16-byte IV attachment";
+        let cipher = Aes256GcmIv16::new_from_slice(&key).unwrap();
+        let ct = cipher.encrypt(&Nonce::from(iv), plaintext.as_slice()).unwrap();
+        std::fs::write(&enc_path, &ct).unwrap();
+
+        decrypt_file(&enc_path, &dec_path, &key, &iv).unwrap();
+        assert_eq!(std::fs::read(&dec_path).unwrap(), plaintext);
+
+        let mut bad = ct.clone();
+        bad[0] ^= 0x01;
+        std::fs::write(&enc_path, &bad).unwrap();
+        assert!(decrypt_file(&enc_path, &dec_path, &key, &iv).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

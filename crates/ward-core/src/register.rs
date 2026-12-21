@@ -3,12 +3,30 @@
 
 use std::time::Duration;
 
+use ward_xmpp::XmppError;
 use ward_xmpp::forms::DataForm;
 pub use ward_xmpp::register::{PROVIDERS_URL, Provider, RegisterOptions, RegistrationForm};
 
 use crate::http::{HttpClient, HttpRequestOptions};
 use crate::session::AccountSession;
 use crate::{CoreError, Result};
+
+fn map_registration_err(err: XmppError) -> CoreError {
+    match err {
+        XmppError::Stanza { condition, text } => CoreError::Registration {
+            message: if text.is_empty() {
+                condition.clone()
+            } else {
+                text
+            },
+            condition,
+        },
+        other => CoreError::Registration {
+            condition: String::new(),
+            message: other.to_string(),
+        },
+    }
+}
 
 /// Fetch the server's XEP-0077 registration form.
 pub async fn get_form(
@@ -18,10 +36,7 @@ pub async fn get_form(
 ) -> Result<RegistrationForm> {
     ward_xmpp::register::get_form(domain, opts, preauth)
         .await
-        .map_err(|e| CoreError::Registration {
-            condition: String::new(),
-            message: e.to_string(),
-        })
+        .map_err(map_registration_err)
 }
 
 /// Register a new account via XEP-0077. Returns the new bare JID.
@@ -36,10 +51,7 @@ pub async fn register_account(
 ) -> Result<String> {
     ward_xmpp::register::register_account(domain, username, password, form, legacy_extra, opts, preauth)
         .await
-        .map_err(|e| CoreError::Registration {
-            condition: String::new(),
-            message: e.to_string(),
-        })
+        .map_err(map_registration_err)
 }
 
 /// Change account password on the server (XEP-0077).

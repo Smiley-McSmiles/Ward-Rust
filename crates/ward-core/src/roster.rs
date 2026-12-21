@@ -2,7 +2,7 @@
 //! spam reporting (XEP-0377), nicknames (XEP-0172), and avatars (XEP-0084 + XEP-0153).
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
@@ -907,7 +907,7 @@ impl Roster {
             for it in data_items {
                 if let Some(p) = it.payload
                     && p.name == "data"
-                    && let Ok(bytes) = B64.decode(p.text().trim())
+                    && let Ok(bytes) = B64.decode(p.text().split_whitespace().collect::<String>())
                     && let Ok((actual_sha, path)) = save_avatar(&core.paths, &bytes)
                 {
                     let _ = self
@@ -974,6 +974,32 @@ impl Roster {
             && !items.is_empty()
         {
             self.on_pep_avatar_meta(session, &own, &items, &[]).await;
+            return Ok(());
+        }
+        // XEP-0153 fallback: check own vCard-temp photo when PEP avatar metadata is absent.
+        if let Some(core) = self.core()
+            && let Ok(res) = session
+                .iq(
+                    "get",
+                    None,
+                    Element::new("vCard", NS_VCARD),
+                    Duration::from_secs(30),
+                )
+                .await
+            && let Some(vc) = res.child("vCard", NS_VCARD)
+            && let Some(photo) = vc.child("PHOTO", NS_VCARD)
+            && let Some(binval) = photo.child_text("BINVAL", NS_VCARD)
+            && let Ok(bytes) = B64.decode(binval.split_whitespace().collect::<String>())
+            && let Ok((actual_sha, path)) = save_avatar(&core.paths, &bytes)
+        {
+            let _ = self
+                .set_avatar_hash(
+                    session.account_id,
+                    &own,
+                    &actual_sha,
+                    &path.to_string_lossy(),
+                )
+                .await;
         }
         Ok(())
     }
@@ -1122,6 +1148,13 @@ impl Roster {
     }
 
     pub async fn handle_blocking_push(&self, session: &AccountSession, iq: &Element) -> Result<()> {
+        // XEP-0191 §3.3 / §3.4: block/unblock pushes MUST originate from the user's own bare JID (or no `from`).
+        let own = bare_jid(&session.jid());
+        let frm = bare_jid(iq.attr("from").unwrap_or(""));
+        if !frm.is_empty() && frm != own {
+            session.reply_iq_error(iq, "forbidden");
+            return Ok(());
+        }
         session.reply_iq_result(iq, None);
         let aid = session.account_id;
         if let Some(b) = iq.child("block", NS_BLOCKING) {
@@ -1218,10 +1251,5 @@ impl Roster {
         let valid = valid_sha1(sha)?;
         let p = core.paths.avatars_cache().join(valid);
         p.exists().then_some(p)
-    }
-
-    #[allow(dead_code)]
-    fn is_cached_avatar(path: &Path, cache_dir: &Path) -> bool {
-        crate::util::is_under_dir(path, cache_dir)
     }
 }

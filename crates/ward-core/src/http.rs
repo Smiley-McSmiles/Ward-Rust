@@ -294,7 +294,9 @@ impl HttpClient {
                 }
             })?;
 
+            let status = resp.status().as_u16();
             if body_file.is_some()
+                && (200..300).contains(&status)
                 && let Some(ref tr) = transfer
             {
                 let total = tr.total.load(Ordering::SeqCst);
@@ -303,8 +305,6 @@ impl HttpClient {
                     let _ = tr.tick(total - done);
                 }
             }
-
-            let status = resp.status().as_u16();
             let mut rh = HashMap::new();
             for (k, v) in resp.headers() {
                 if let Ok(val) = v.to_str() {

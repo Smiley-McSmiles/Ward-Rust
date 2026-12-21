@@ -16,34 +16,68 @@ use crate::{BridgeError, Result};
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
-pub const ADMIN_ONLY_TOOLS: &[&str] = &["send_invite", "accept_request", "decline_request"];
+pub const ADMIN_ONLY_TOOLS: &[&str] = &[
+    "send_invite",
+    "accept_request",
+    "decline_request",
+    "join_room",
+];
 
 pub fn tools() -> Vec<Value> {
     vec![
         json!({
             "name": "ward_status",
-            "description": "Check Ward connection status, enabled XMPP accounts, PQ / OMEMO / PGP availability, preferred protocol, and unread count.",
+            "description": "Check Ward connection status, enabled XMPP and Matrix accounts, PQ / OMEMO / PGP / Matrix (Megolm) E2EE availability, preferred protocol, and unread count.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
         }),
         json!({
+            "name": "resync_history",
+            "description": "Trigger history sync across connected XMPP (MAM) and Matrix (/sync + key backup restore) accounts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account_id": {"type": "integer"},
+                },
+            },
+        }),
+        json!({
+            "name": "join_room",
+            "description": "Admin-only: join a Matrix room (!room:server or #alias:server) or XMPP MUC (room@conference.host).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "room": {"type": "string", "description": "Matrix room ID (!room:server), alias (#alias:server), or XMPP MUC bare JID (room@conference.host)."},
+                    "account_id": {"type": "integer"},
+                    "via": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional Matrix homeserver names to join through."
+                    },
+                },
+                "required": ["room"],
+            },
+        }),
+        json!({
             "name": "list_chats",
-            "description": "List recent XMPP chats and group rooms with unread counts and previews.",
+            "description": "List recent XMPP and Matrix chats, DMs, spaces, and group rooms with protocol, unread counts, and previews.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
                     "unread_only": {"type": "boolean", "default": false},
+                    "account_id": {"type": "integer", "description": "Filter chats to a specific account ID."},
+                    "protocol": {"type": "string", "enum": ["xmpp", "matrix"], "description": "Filter chats by protocol (xmpp or matrix)."},
                 },
             },
         }),
         json!({
             "name": "get_messages",
-            "description": "Read recent messages and attachment file paths/images from a chat.",
+            "description": "Read recent messages (including Matrix threads) and attachment file paths/images from an XMPP or Matrix chat.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "chat_id": {"type": "integer"},
-                    "jid": {"type": "string", "description": "Contact or room bare JID if chat_id is omitted."},
+                    "jid": {"type": "string", "description": "Contact JID, Matrix user ID (@user:server), or room ID/JID (!room:server, #alias:server, room@conference.host) if chat_id is omitted."},
                     "account_id": {"type": "integer"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 30},
                     "before_id": {"type": "integer", "default": 0},
@@ -65,7 +99,7 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "wait_for_messages",
-            "description": "Long-poll until a new incoming XMPP message arrives (or timeout expires).",
+            "description": "Long-poll until a new incoming XMPP or Matrix message arrives (or timeout expires).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -76,27 +110,28 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "send_message",
-            "description": "Send a text message (encrypted with PQ by default, falling back to OMEMO 2 / OMEMO when enabled) to a chat_id or JID.",
+            "description": "Send a text message (encrypted with Ward PQ / OMEMO on XMPP or Megolm E2EE on Matrix when enabled, optionally in a Matrix thread via thread_root_id) to a chat_id, XMPP JID, or Matrix ID (@user:server, !room:server, #alias:server).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "chat_id": {"type": "integer"},
-                    "jid": {"type": "string"},
+                    "jid": {"type": "string", "description": "Target XMPP JID, Matrix user ID (@user:server), or room ID/alias (!room:server, #alias:server)."},
                     "account_id": {"type": "integer"},
                     "body": {"type": "string"},
                     "reply_to_id": {"type": "integer"},
+                    "thread_root_id": {"type": "string", "description": "Optional Matrix thread root event ID ($event_id) to reply inside a thread."},
                 },
                 "required": ["body"],
             },
         }),
         json!({
             "name": "send_file",
-            "description": "Upload and send an image or file (encrypted with PQ or OMEMO when enabled) to a chat_id or JID.",
+            "description": "Upload and send an image or file (encrypted with PQ/OMEMO on XMPP or Megolm E2EE on Matrix when enabled) to a chat_id, XMPP JID, or Matrix ID (@user:server, !room:server, #alias:server).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "chat_id": {"type": "integer"},
-                    "jid": {"type": "string"},
+                    "jid": {"type": "string", "description": "Target XMPP JID, Matrix user ID (@user:server), or room ID/alias (!room:server, #alias:server)."},
                     "account_id": {"type": "integer"},
                     "path": {"type": "string"},
                     "caption": {"type": "string", "default": ""},
@@ -133,7 +168,7 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "send_invite",
-            "description": "Admin-only: send an XMPP contact invite (or MUC room invite if room/group chat_id is given).",
+            "description": "Admin-only: send an XMPP contact invite, XMPP MUC room invite, or Matrix room invite / DM (@user:server, !room:server).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -191,6 +226,8 @@ pub fn tools() -> Vec<Value> {
 pub fn tool_to_method(name: &str) -> Option<&'static str> {
     match name {
         "ward_status" => Some("status"),
+        "resync_history" => Some("resync_history"),
+        "join_room" => Some("join_room"),
         "list_chats" => Some("list_chats"),
         "get_messages" => Some("get_messages"),
         "search_messages" => Some("search_messages"),
@@ -392,11 +429,29 @@ impl<C: RpcCaller> McpServer<C> {
                         }));
                     }
                     if !scoped_chat_id.is_empty() {
-                        if name == "search_messages"
+                        if matches!(name, "search_messages" | "wait_for_messages")
                             && !args.contains_key("chat_id")
                             && let Ok(cid) = scoped_chat_id.parse::<i64>()
                         {
                             args.insert("chat_id".to_string(), json!(cid));
+                        }
+                        if matches!(
+                            name,
+                            "get_messages"
+                                | "send_message"
+                                | "send_file"
+                                | "send_reaction"
+                                | "mark_read"
+                        ) && args.contains_key("jid")
+                        {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{"type": "text", "text": "Permission denied: guest sessions can only access their own chat."}],
+                                    "isError": true,
+                                },
+                            }));
                         }
                         if let Some(cid_val) = args.get("chat_id") {
                             let cid_str = match cid_val {
