@@ -410,7 +410,11 @@ impl E2E {
             match core.pq.encrypt_stanza(session, chat, el).await {
                 Ok(res) => return Ok(res),
                 Err(CoreError::PqNoPeerDevices(_)) if allow_pq_fallback => {
-                    match core.omemo.encrypt_stanza(session, chat, el, "").await {
+                    match core
+                        .omemo
+                        .encrypt_stanza(session, chat, el, self.omemo_force_mode(chat))
+                        .await
+                    {
                         Ok(res) => return Ok(res),
                         Err(CoreError::EncryptionBlocked(_)) if policy != "always" => {
                             return Ok((el.clone(), String::new()));

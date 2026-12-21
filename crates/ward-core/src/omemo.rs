@@ -856,12 +856,17 @@ impl OmemoService {
     ///   are known yet), falling back to OMEMO 2 only if peer devices are strictly OMEMO 2.
     /// - `""` (OMEMO 2 / PQ-fallback mode): selects Legacy when any active eligible peer
     ///   device only supports Legacy (e.g. Gajim), otherwise OMEMO 2.
+    ///
+    /// Selection depends solely on `force` and eligible peer devices regardless of whether
+    /// the stanza carries a `<body>`, so body-less stanzas (`<displayed/>`, `<reactions/>`,
+    /// `<retract/>`) in Legacy / mixed-device chats stay on `OmemoVersion::Legacy` and pass
+    /// through unencrypted instead of upgrading to OMEMO 2.
     pub fn choose_send_version(
         &self,
         account_id: i64,
         peer_recipients: &[String],
         force: &str,
-        has_body: bool,
+        _has_body: bool,
     ) -> OmemoVersion {
         if force == "omemo2" {
             return OmemoVersion::Omemo2;
@@ -869,7 +874,7 @@ impl OmemoService {
         if force == "omemo-legacy" {
             return OmemoVersion::Legacy;
         }
-        if self.legacy_enabled() && has_body {
+        if self.legacy_enabled() {
             if peer_recipients.is_empty() {
                 if force == "prefer-legacy" {
                     return OmemoVersion::Legacy;
@@ -1100,7 +1105,9 @@ impl OmemoService {
             },
             "OMEMO",
         );
-        out.add_child(Element::new("body", NS_CLIENT).with_text(FALLBACK_BODY));
+        if body.is_some() {
+            out.add_child(Element::new("body", NS_CLIENT).with_text(FALLBACK_BODY));
+        }
         if out.child("store", NS_HINTS).is_none() {
             out.add_child(Element::new("store", NS_HINTS));
         }

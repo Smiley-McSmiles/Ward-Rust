@@ -1449,6 +1449,19 @@ async fn dryrun_6_omemo2_and_legacy_omemo_pep_and_roundtrip() {
         OmemoVersion::Omemo2
     );
 
+    // Body-less <displayed/> marker in OMEMO 2 chat: encrypted with OMEMO 2 and NO fallback <body>
+    let mut displayed = sess_a.new_message("bob@example.com", "chat", None);
+    displayed.add_child(
+        Element::new("displayed", ward_xmpp::stanzas::NS_MARKERS).with_attr("id", "m1"),
+    );
+    let (enc_disp, enc_label) = core_a.e2e.encrypt(&sess_a, &chat_ab, &displayed).await.unwrap();
+    assert_eq!(enc_label, "omemo2");
+    assert!(enc_disp.child("encrypted", ward_omemo::NS_OMEMO2).is_some());
+    assert!(
+        enc_disp.child("body", NS_CLIENT).is_none(),
+        "body-less encrypted stanza must not attach fallback <body>"
+    );
+
     core_a.messaging.send_text(&chat_ab, "Secret OMEMO2", None, false).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     let chat_ba = core_b.chats.find(aid_b, "alice@example.com", "chat").unwrap();
@@ -1466,6 +1479,39 @@ async fn dryrun_6_omemo2_and_legacy_omemo_pep_and_roundtrip() {
         core_a.omemo.choose_send_version(aid_a, &["bob@example.com".into()], "omemo-legacy", false),
         OmemoVersion::Legacy
     );
+    let (leg_disp, leg_label) = core_a.e2e.encrypt(&sess_a, &chat_ab, &displayed).await.unwrap();
+    assert!(leg_label.is_empty());
+    assert!(leg_disp.child("encrypted", ward_omemo::NS_OMEMO2).is_none());
+    assert!(leg_disp.child("body", NS_CLIENT).is_none());
+    assert!(leg_disp.child("displayed", ward_xmpp::stanzas::NS_MARKERS).is_some());
+
+    // Default encryption with a Legacy-only peer device alongside OMEMO 2: <displayed/> must stay
+    // unencrypted and never upgrade to OMEMO 2.
+    core_a.chats.set_encryption(chat_ab.row.id, "default").await.unwrap();
+    let chat_ab_default = core_a.chats.get(chat_ab.row.id).unwrap();
+    let mut mixed_devs = core_a
+        .omemo
+        .refresh(&sess_a, "bob@example.com", false)
+        .await
+        .unwrap();
+    mixed_devs.push(ward_omemo::session::DeviceInfo {
+        jid: "bob@example.com".to_string(),
+        device_id: 999_001,
+        fingerprint: String::new(),
+        label: None,
+        trust: ward_omemo::TrustLevel::Blind,
+        active: true,
+        own: false,
+        this_device: false,
+        versions: vec![OmemoVersion::Legacy],
+    });
+    core_a.omemo.set_cached_devices(aid_a, "bob@example.com", mixed_devs);
+    let (def_disp, def_label) = core_a.e2e.encrypt(&sess_a, &chat_ab_default, &displayed).await.unwrap();
+    assert!(def_label.is_empty());
+    assert!(def_disp.child("encrypted", ward_omemo::NS_OMEMO2).is_none());
+    assert!(def_disp.child("body", NS_CLIENT).is_none());
+    assert!(def_disp.child("displayed", ward_xmpp::stanzas::NS_MARKERS).is_some());
+
     core_a.messaging.send_text(&chat_ab, "Secret Legacy OMEMO", None, false).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     let bob_msgs = core_b.chats.load_page(chat_ba.row.id, 20).await.unwrap();

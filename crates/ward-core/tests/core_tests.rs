@@ -393,6 +393,16 @@ async fn omemo_device_list_repair_carbon_split_diagnostics_and_heal() {
             .choose_send_version(aid, &["bob@example.com".to_string()], "", true),
         OmemoVersion::Legacy
     );
+    assert_eq!(
+        core.omemo
+            .choose_send_version(aid, &["bob@example.com".to_string()], "", false),
+        OmemoVersion::Legacy
+    );
+    assert_eq!(
+        core.omemo
+            .choose_send_version(aid, &["bob@example.com".to_string()], "prefer-legacy", false),
+        OmemoVersion::Legacy
+    );
 
     // Peer supports OMEMO 2 on all devices -> choose_send_version prefers Omemo2
     core.omemo.set_cached_devices(
@@ -403,6 +413,21 @@ async fn omemo_device_list_repair_carbon_split_diagnostics_and_heal() {
     assert_eq!(
         core.omemo
             .choose_send_version(aid, &["bob@example.com".to_string()], "", true),
+        OmemoVersion::Omemo2
+    );
+    assert_eq!(
+        core.omemo
+            .choose_send_version(aid, &["bob@example.com".to_string()], "", false),
+        OmemoVersion::Omemo2
+    );
+    assert_eq!(
+        core.omemo
+            .choose_send_version(aid, &["bob@example.com".to_string()], "prefer-legacy", false),
+        OmemoVersion::Legacy
+    );
+    assert_eq!(
+        core.omemo
+            .choose_send_version(aid, &["bob@example.com".to_string()], "omemo2", false),
         OmemoVersion::Omemo2
     );
 
@@ -420,6 +445,16 @@ async fn omemo_device_list_repair_carbon_split_diagnostics_and_heal() {
             .choose_send_version(aid, &["bob@example.com".to_string()], "", true),
         OmemoVersion::Legacy
     );
+    assert_eq!(
+        core.omemo
+            .choose_send_version(aid, &["bob@example.com".to_string()], "", false),
+        OmemoVersion::Legacy
+    );
+    assert_eq!(
+        core.omemo
+            .choose_send_version(aid, &["bob@example.com".to_string()], "prefer-legacy", false),
+        OmemoVersion::Legacy
+    );
 
     // First-message BTBV: Undecided Legacy-only device still selects Legacy before first send
     let mut undecided_legacy = omemo_device(205, vec![OmemoVersion::Legacy]);
@@ -429,6 +464,11 @@ async fn omemo_device_list_repair_carbon_split_diagnostics_and_heal() {
     assert_eq!(
         core.omemo
             .choose_send_version(aid, &["carol@example.com".to_string()], "", true),
+        OmemoVersion::Legacy
+    );
+    assert_eq!(
+        core.omemo
+            .choose_send_version(aid, &["carol@example.com".to_string()], "", false),
         OmemoVersion::Legacy
     );
 

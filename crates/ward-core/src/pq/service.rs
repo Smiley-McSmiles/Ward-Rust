@@ -943,7 +943,9 @@ impl PqService {
             payload_b64.as_deref(),
         ));
         stanzas::add_eme(&mut out, NS_PQ, EME_NAME);
-        out.add_child(Element::new("body", NS_CLIENT).with_text(FALLBACK_BODY));
+        if el.child_text("body", NS_CLIENT).is_some() {
+            out.add_child(Element::new("body", NS_CLIENT).with_text(FALLBACK_BODY));
+        }
         if out.child("store", NS_HINTS).is_none() {
             out.add_child(Element::new("store", NS_HINTS));
         }

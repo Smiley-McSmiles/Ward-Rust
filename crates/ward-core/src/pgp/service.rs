@@ -257,7 +257,9 @@ impl PgpService {
         }
         out.add_child(Element::new("openpgp", NS_OPENPGP).with_text(B64.encode(ct)));
         stanzas::add_eme(&mut out, NS_OPENPGP, "OpenPGP for XMPP");
-        out.add_child(Element::new("body", NS_CLIENT).with_text(FALLBACK_BODY));
+        if el.child_text("body", NS_CLIENT).is_some() {
+            out.add_child(Element::new("body", NS_CLIENT).with_text(FALLBACK_BODY));
+        }
         if out.child("store", NS_HINTS).is_none() {
             out.add_child(Element::new("store", NS_HINTS));
         }
