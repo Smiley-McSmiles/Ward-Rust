@@ -293,15 +293,18 @@ impl SecretStore {
             let nonce_arr: [u8; 12] = nonce_bytes
                 .try_into()
                 .map_err(|_| StorageError::Crypto("invalid AES-GCM nonce length".into()))?;
-            let key = derive_local_key(&self.enc_path, &salt)?;
-            let cipher = Aes256Gcm::new_from_slice(&*key)
-                .map_err(|e| StorageError::Crypto(format!("cipher init failed: {e}")))?;
             let nonce = Nonce::from(nonce_arr);
-            let pt = Zeroizing::new(
-                cipher
-                    .decrypt(&nonce, ct.as_slice())
-                    .map_err(|_| StorageError::Crypto("secrets decryption failed".into()))?,
-            );
+            let mut decrypted = None;
+            for key in candidate_local_keys(&self.enc_path, &salt)? {
+                let cipher = Aes256Gcm::new_from_slice(&*key)
+                    .map_err(|e| StorageError::Crypto(format!("cipher init failed: {e}")))?;
+                if let Ok(pt) = cipher.decrypt(&nonce, ct.as_slice()) {
+                    decrypted = Some(Zeroizing::new(pt));
+                    break;
+                }
+            }
+            let pt = decrypted
+                .ok_or_else(|| StorageError::Crypto("secrets decryption failed".into()))?;
             let map: HashMap<String, String> = serde_json::from_slice(&pt)?;
             return Ok(map);
         }
@@ -347,6 +350,15 @@ fn file_map_key(jid: &str, kind: &str) -> String {
 }
 
 fn derive_local_key(path: &Path, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    let user = primary_username();
+    derive_local_key_for_user(path, salt, user.as_deref())
+}
+
+fn derive_local_key_for_user(
+    path: &Path,
+    salt: &[u8],
+    user: Option<&str>,
+) -> Result<Zeroizing<[u8; 32]>> {
     let mut ikm = Vec::new();
     ikm.extend_from_slice(APP_ID.as_bytes());
     if let Ok(mid) = fs::read_to_string("/etc/machine-id") {
@@ -359,14 +371,197 @@ fn derive_local_key(path: &Path, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
     }
     #[cfg(unix)]
     {
-        if let Ok(user) = std::env::var("USER") {
-            ikm.extend_from_slice(user.as_bytes());
+        if let Some(u) = user
+            && !u.is_empty()
+        {
+            ikm.extend_from_slice(u.as_bytes());
         }
     }
+    #[cfg(not(unix))]
+    let _ = user;
 
     let hk = Hkdf::<Sha256>::new(Some(salt), &ikm);
     let mut okm = Zeroizing::new([0u8; 32]);
     hk.expand(b"ward-secrets-v1", &mut *okm)
         .map_err(|_| StorageError::Crypto("HKDF expand failed".into()))?;
     Ok(okm)
+}
+
+fn candidate_local_keys(path: &Path, salt: &[u8]) -> Result<Vec<Zeroizing<[u8; 32]>>> {
+    let mut users: Vec<Option<String>> = Vec::new();
+    #[cfg(unix)]
+    {
+        for var in ["USER", "LOGNAME"] {
+            if let Ok(val) = std::env::var(var)
+                && !val.is_empty()
+                && !users.iter().any(|u| u.as_deref() == Some(val.as_str()))
+            {
+                users.push(Some(val));
+            }
+        }
+        if let Some(euser) = resolve_effective_username()
+            && !euser.is_empty()
+            && !users.iter().any(|u| u.as_deref() == Some(euser.as_str()))
+        {
+            users.push(Some(euser));
+        }
+    }
+    // Backward compatibility for envelopes created when USER was unset.
+    users.push(None);
+
+    let mut keys = Vec::with_capacity(users.len());
+    for u in users {
+        keys.push(derive_local_key_for_user(path, salt, u.as_deref())?);
+    }
+    Ok(keys)
+}
+
+#[cfg(unix)]
+fn primary_username() -> Option<String> {
+    std::env::var("USER")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("LOGNAME").ok().filter(|s| !s.is_empty()))
+        .or_else(resolve_effective_username)
+}
+
+#[cfg(not(unix))]
+fn primary_username() -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+fn resolve_effective_username() -> Option<String> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let euid = parse_euid_from_proc_status(&status)?;
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    parse_username_from_passwd(&passwd, euid)
+}
+
+#[cfg(unix)]
+fn parse_euid_from_proc_status(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut parts = rest.split_whitespace();
+            let real = parts.next()?;
+            let effective = parts.next().unwrap_or(real);
+            return effective.parse().ok();
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn parse_username_from_passwd(passwd: &str, uid: u32) -> Option<String> {
+    let target = uid.to_string();
+    for line in passwd.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let _pw = fields.next()?;
+        let id = fields.next()?;
+        if id == target && !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_proc_status_and_passwd_helpers() {
+        #[cfg(unix)]
+        {
+            let status = "Name:\tward\nUid:\t1000\t1001\t1001\t1001\nGid:\t1000\t1000\n";
+            assert_eq!(parse_euid_from_proc_status(status), Some(1001));
+            let passwd = "root:x:0:0:root:/root:/bin/bash\npi:x:1001:1001::/home/pi:/bin/bash\n";
+            assert_eq!(
+                parse_username_from_passwd(passwd, 1001).as_deref(),
+                Some("pi")
+            );
+            assert_eq!(parse_username_from_passwd(passwd, 9999), None);
+        }
+    }
+
+    #[test]
+    fn decrypt_supports_legacy_unset_user_and_effective_user() {
+        let dir = std::env::temp_dir().join(format!(
+            "ward-secrets-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let enc_path = dir.join("passwords.enc");
+        let legacy_path = dir.join("passwords.json");
+        let store = SecretStore::from_paths(&enc_path, &legacy_path);
+
+        // Encrypt an envelope with no username (simulating older headless service without USER).
+        let salt = [7u8; 16];
+        let nonce_bytes = [3u8; 12];
+        let key_none = derive_local_key_for_user(&enc_path, &salt, None).unwrap();
+        let cipher = Aes256Gcm::new_from_slice(&*key_none).unwrap();
+        let mut map = HashMap::new();
+        map.insert("bot@example.org password".to_string(), "s3cr3t".to_string());
+        let ct = cipher
+            .encrypt(&Nonce::from(nonce_bytes), serde_json::to_vec(&map).unwrap().as_slice())
+            .unwrap();
+        let env = EncryptedSecretsEnvelope {
+            v: 1,
+            salt: B64.encode(salt),
+            nonce: B64.encode(nonce_bytes),
+            ct: B64.encode(ct),
+        };
+        write_json_atomic(&enc_path, &env, 0o600).unwrap();
+
+        // Must decrypt cleanly even when USER is set in the current environment.
+        let loaded = store.load_file_map().unwrap();
+        assert_eq!(
+            loaded.get("bot@example.org password").map(String::as_str),
+            Some("s3cr3t")
+        );
+
+        // Saving and reloading via normal API also round-trips cleanly.
+        let mut map2 = HashMap::new();
+        map2.insert("bot@example.org password".to_string(), "rotated".to_string());
+        store.save_file_map(&map2).unwrap();
+        let loaded2 = store.load_file_map().unwrap();
+        assert_eq!(
+            loaded2.get("bot@example.org password").map(String::as_str),
+            Some("rotated")
+        );
+
+        #[cfg(unix)]
+        {
+            // Encrypt explicitly with effective UID username and verify candidate keys decrypt it.
+            if let Some(euser) = resolve_effective_username() {
+                let key_euser =
+                    derive_local_key_for_user(&enc_path, &salt, Some(euser.as_str())).unwrap();
+                let cipher = Aes256Gcm::new_from_slice(&*key_euser).unwrap();
+                let ct = cipher
+                    .encrypt(
+                        &Nonce::from(nonce_bytes),
+                        serde_json::to_vec(&map).unwrap().as_slice(),
+                    )
+                    .unwrap();
+                let env = EncryptedSecretsEnvelope {
+                    v: 1,
+                    salt: B64.encode(salt),
+                    nonce: B64.encode(nonce_bytes),
+                    ct: B64.encode(ct),
+                };
+                write_json_atomic(&enc_path, &env, 0o600).unwrap();
+                let loaded3 = store.load_file_map().unwrap();
+                assert_eq!(
+                    loaded3.get("bot@example.org password").map(String::as_str),
+                    Some("s3cr3t")
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

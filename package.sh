@@ -11,7 +11,9 @@ set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "$0")" && pwd)
 cd "$ROOT"
 
-# Handle --version V before reading Cargo.toml so all outputs use the new version.
+# Handle --version V, --target TRIPLE, and --headless before reading Cargo.toml.
+TARGET_TRIPLE="${PKG_TARGET:-}"
+HEADLESS="${PKG_HEADLESS:-0}"
 NEW_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -24,6 +26,19 @@ while [ $# -gt 0 ]; do
             python3 "$ROOT/tools/set_version.py" "${1#*=}"
             shift
             ;;
+        --target)
+            [ $# -ge 2 ] || { echo "--target needs a Rust target triple or arch alias (arm64, armhf, x86_64)" >&2; exit 2; }
+            TARGET_TRIPLE="$2"
+            shift 2
+            ;;
+        --target=*)
+            TARGET_TRIPLE="${1#*=}"
+            shift
+            ;;
+        --headless)
+            HEADLESS=1
+            shift
+            ;;
         *)
             NEW_ARGS+=("$1")
             shift
@@ -32,12 +47,28 @@ while [ $# -gt 0 ]; do
 done
 set -- "${NEW_ARGS[@]+"${NEW_ARGS[@]}"}"
 
+normalize_target() {
+    case "${1:-}" in
+        ""|host|native) echo "" ;;
+        x86_64|amd64|x86_64-unknown-linux-gnu) echo "x86_64-unknown-linux-gnu" ;;
+        arm64|aarch64|aarch64-unknown-linux-gnu) echo "aarch64-unknown-linux-gnu" ;;
+        armhf|armv7|armv7l|armv7h|armv7-unknown-linux-gnueabihf) echo "armv7-unknown-linux-gnueabihf" ;;
+        *-*-*) echo "$1" ;;
+        *) echo "unsupported --target: $1 (use arm64/aarch64, armhf/armv7, x86_64/amd64, or a Rust target triple)" >&2; exit 2 ;;
+    esac
+}
+TARGET_TRIPLE=$(normalize_target "$TARGET_TRIPLE")
+
 NAME=ward
+PKGNAME=$NAME
+[ "$HEADLESS" = "1" ] && PKGNAME="${NAME}-headless"
 APPID=io.github.smiley_mcsmiles.Ward
 URL=https://github.com/smiley-mcsmiles/Ward-Rust
 MAINT="Ward contributors <ward@users.noreply.github.com>"
 DESC="XMPP and Matrix client for GTK 4 and libadwaita, encrypted by default"
 LONGDESC="Ward is a native GTK 4 and libadwaita XMPP and Matrix client written in Rust, with Ward PQ (PQXDH+SPQR), OMEMO 2, Legacy OMEMO, OpenPGP, and Matrix Olm/Megolm encryption built in."
+HEADLESS_DESC="Headless XMPP and Matrix daemon, JSON-RPC API, and MCP server"
+HEADLESS_LONGDESC="Ward headless build (zero GTK 4 / Libadwaita or display server dependencies), installing /usr/bin/ward with --headless, --mcp, --api, and --setup-agent support for Raspberry Pi and headless Linux servers."
 
 VERSION=$(awk '
     /^\[workspace\.package\]/ { in_sec=1; next }
@@ -89,7 +120,215 @@ find_cargo() {
     return 1
 }
 
+host_triple() {
+    case "$(uname -m)" in
+        x86_64|amd64)  echo "x86_64-unknown-linux-gnu" ;;
+        aarch64|arm64) echo "aarch64-unknown-linux-gnu" ;;
+        armv7l|armv7h) echo "armv7-unknown-linux-gnueabihf" ;;
+        *)             echo "$(uname -m)-unknown-linux-gnu" ;;
+    esac
+}
+
+is_cross() {
+    [ -n "$TARGET_TRIPLE" ] && [ "$TARGET_TRIPLE" != "$(host_triple)" ]
+}
+
+effective_triple() {
+    if [ -n "$TARGET_TRIPLE" ]; then
+        echo "$TARGET_TRIPLE"
+    else
+        host_triple
+    fi
+}
+
+pkg_linux_arch() {
+    case "$(effective_triple)" in
+        x86_64-*)  echo "x86_64" ;;
+        aarch64-*) echo "aarch64" ;;
+        armv7-*)   echo "armv7l" ;;
+        *)         uname -m ;;
+    esac
+}
+
+arch_pkg_arch() {
+    case "$(effective_triple)" in
+        x86_64-*)  echo "x86_64" ;;
+        aarch64-*) echo "aarch64" ;;
+        armv7-*)   echo "armv7h" ;;
+        *)         uname -m ;;
+    esac
+}
+
+build_cross_bin() {
+    local variant="gtk" image deb_foreign gnu_prefix
+    local cc_env ar_env linker_env pkgconfig_env pkgconfig_dir
+    local cargo_features="" apt_pkgs target_dir apt_cache_dir
+    if [ "$HEADLESS" = "1" ]; then
+        variant="headless"
+        image=${ARM_HEADLESS_IMAGE:-docker.io/library/debian:12}
+        cargo_features="--no-default-features"
+        target_dir="$BUILD/cross-target-headless"
+        apt_cache_dir="$BUILD/cross-apt-debian12"
+    else
+        image=${ARM_GTK_IMAGE:-docker.io/library/debian:13}
+        target_dir="$BUILD/cross-target-gtk"
+        apt_cache_dir="$BUILD/cross-apt-debian13"
+    fi
+
+    BIN="$BUILD/cross-bin/${variant}/${TARGET_TRIPLE}/ward"
+    if [ "${PKG_BIN_DONE:-0}" = "1" ] && [ -x "$BIN" ]; then
+        export BIN_STRIPPED=1
+        return 0
+    fi
+
+    case "$TARGET_TRIPLE" in
+        aarch64-unknown-linux-gnu)
+            deb_foreign="arm64"
+            gnu_prefix="aarch64-linux-gnu"
+            cc_env="CC_aarch64_unknown_linux_gnu"
+            ar_env="AR_aarch64_unknown_linux_gnu"
+            linker_env="CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"
+            pkgconfig_env="PKG_CONFIG_LIBDIR_aarch64_unknown_linux_gnu"
+            pkgconfig_dir="/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig"
+            ;;
+        armv7-unknown-linux-gnueabihf)
+            deb_foreign="armhf"
+            gnu_prefix="arm-linux-gnueabihf"
+            cc_env="CC_armv7_unknown_linux_gnueabihf"
+            ar_env="AR_armv7_unknown_linux_gnueabihf"
+            linker_env="CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER"
+            pkgconfig_env="PKG_CONFIG_LIBDIR_armv7_unknown_linux_gnueabihf"
+            pkgconfig_dir="/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig"
+            ;;
+        *)
+            echo "cross-build container does not support target: $TARGET_TRIPLE" >&2
+            exit 1
+            ;;
+    esac
+
+    local engine
+    engine=$(command -v podman || command -v docker || true)
+    [ -n "$engine" ] || { echo "cross-building $TARGET_TRIPLE requires podman or docker" >&2; exit 1; }
+
+    apt_pkgs="gcc libc6-dev gcc-${gnu_prefix} libc6-dev:${deb_foreign} binutils-${gnu_prefix} ca-certificates"
+    if [ "$HEADLESS" != "1" ]; then
+        apt_pkgs="$apt_pkgs pkg-config libgtk-4-dev:${deb_foreign} libadwaita-1-dev:${deb_foreign}"
+    fi
+
+    local out_dir="$BUILD/cross-bin/${variant}/${TARGET_TRIPLE}"
+    local src_stage="$BUILD/cross-src"
+    local cargo_home="$BUILD/cross-cargo"
+    mkdir -p "$out_dir" "$src_stage" "$cargo_home" "$target_dir" "$apt_cache_dir"
+
+    if [ ! -d "$cargo_home/registry" ] && [ -d "$HOME/.cargo/registry" ]; then
+        log "pre-seeding cross cargo registry cache from ~/.cargo/registry"
+        cp -a "$HOME/.cargo/registry" "$cargo_home/registry"
+    fi
+
+    rm -rf "$src_stage"
+    mkdir -p "$src_stage"
+    tar -C "$ROOT" \
+        --exclude=./.git \
+        --exclude=./.flatpak-builder \
+        --exclude=./target \
+        --exclude=./crates/ward-matrix-jni/target \
+        --exclude=./dist \
+        --exclude=./build \
+        -cf - . | tar -C "$src_stage" -xf -
+
+    local rustc_real="" toolchain_root="" use_host_toolchain=0
+    if have rustup; then
+        rustc_real=$(rustup which rustc 2>/dev/null || true)
+        [ -n "$rustc_real" ] && toolchain_root=$(dirname "$(dirname "$rustc_real")")
+    fi
+
+    local container_args=(run --rm)
+    case "$engine" in
+        *podman) container_args+=(--security-opt label=disable) ;;
+    esac
+
+    if [ -n "$toolchain_root" ] && [ -d "$toolchain_root/lib/rustlib/$TARGET_TRIPLE" ]; then
+        use_host_toolchain=1
+        container_args+=(-v "$toolchain_root:/rust-toolchain:ro")
+    else
+        mkdir -p "$BUILD/cross-rustup"
+        container_args+=(-v "$BUILD/cross-rustup:/rustup")
+    fi
+
+    container_args+=(
+        -v "$src_stage:/src:ro"
+        -v "$out_dir:/out"
+        -v "$cargo_home:/cargo"
+        -v "$target_dir:/target"
+        -v "$apt_cache_dir:/var/cache/apt/archives"
+    )
+
+    local offline_flag=""
+    if [ "${WARD_OFFLINE:-0}" = "1" ] || [ -d "$ROOT/vendor" ]; then
+        offline_flag="--offline"
+    fi
+
+    log "cross-building $PKGNAME ($TARGET_TRIPLE, $variant) in $image with $(basename "$engine")"
+    "$engine" "${container_args[@]}" "$image" bash -c "set -euo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        rm -f /etc/apt/apt.conf.d/docker-clean /var/cache/apt/archives/lock
+        dpkg --add-architecture '$deb_foreign'
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends $apt_pkgs >/dev/null
+
+        export CARGO_HOME=/cargo CARGO_TARGET_DIR=/target
+        if [ '$use_host_toolchain' = '1' ]; then
+            export PATH=\"/rust-toolchain/bin:\$PATH\"
+        else
+            export RUSTUP_HOME=/rustup
+            export PATH=\"\$CARGO_HOME/bin:\$PATH\"
+            if ! command -v rustc >/dev/null 2>&1; then
+                apt-get install -y -qq --no-install-recommends curl >/dev/null
+                curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path >/dev/null
+            fi
+            rustup target add '$TARGET_TRIPLE' >/dev/null
+        fi
+
+        export $linker_env='$gnu_prefix-gcc'
+        export $cc_env='$gnu_prefix-gcc'
+        export $ar_env='$gnu_prefix-ar'
+        export PKG_CONFIG_ALLOW_CROSS=1
+        export $pkgconfig_env='$pkgconfig_dir'
+
+        cd /src
+        cargo build --release --locked $offline_flag --target '$TARGET_TRIPLE' -p ward-gtk $cargo_features
+        cp \"/target/$TARGET_TRIPLE/release/ward\" /out/ward
+        '${gnu_prefix}-strip' --strip-unneeded /out/ward
+        chmod 0755 /out/ward
+        rm -rf /var/cache/apt/archives/partial /var/cache/apt/archives/lock"
+
+    [ -x "$BIN" ] || { echo "expected cross-built binary at $BIN" >&2; exit 1; }
+    export PKG_BIN_DONE=1
+    export BIN_STRIPPED=1
+}
+
 build_host_bin() {
+    if is_cross; then
+        build_cross_bin
+        return 0
+    fi
+    if [ "$HEADLESS" = "1" ]; then
+        BIN="$BUILD/native-headless/ward"
+        if [ "${PKG_BIN_DONE:-0}" = "1" ] && [ -x "$BIN" ]; then
+            return 0
+        fi
+        local cargo_bin
+        cargo_bin=$(find_cargo) || { echo "cargo not found; install Rust from https://rustup.rs" >&2; exit 1; }
+        export PATH="$(dirname "$cargo_bin"):$PATH"
+        local offline=""
+        [ "${WARD_OFFLINE:-0}" = "1" ] || [ -d "$ROOT/vendor" ] && offline="--offline"
+        log "building native headless release binary (cargo build --release --locked $offline -p ward-gtk --no-default-features)"
+        mkdir -p "$BUILD/native-headless" "$BUILD/native-headless-target"
+        CARGO_TARGET_DIR="$BUILD/native-headless-target" cargo build --release --locked $offline -p ward-gtk --no-default-features
+        install -m 0755 "$BUILD/native-headless-target/release/ward" "$BIN"
+        export PKG_BIN_DONE=1
+        return 0
+    fi
     if [ "${PKG_BIN_DONE:-0}" = "1" ] && [ -x "$BIN" ]; then
         return 0
     fi
@@ -108,7 +347,9 @@ stage() {
     local dest=$1 prefix=$2; shift 2
     rm -rf "$dest"
     mkdir -p "$dest"
-    DESTDIR="$dest" sh "$ROOT/install.sh" --prefix "$prefix" --no-post --no-system-links --binary "$BIN" "$@" >/dev/null
+    local extra=()
+    [ "$HEADLESS" = "1" ] && extra+=(--headless)
+    DESTDIR="$dest" sh "$ROOT/install.sh" --prefix "$prefix" --no-post --no-system-links --binary "$BIN" "${extra[@]}" "$@" >/dev/null
 }
 
 POST_COMMON='rm -rf /usr/lib/ward /usr/local/lib/ward 2>/dev/null || true
@@ -147,24 +388,33 @@ build_tar() {
 build_bin_tar() {
     build_host_bin
     local arch bin_name stage_dir
-    arch=$(uname -m)
-    bin_name="${NAME}-${VERSION}-linux-${arch}"
+    arch=$(pkg_linux_arch)
+    bin_name="${PKGNAME}-${VERSION}-linux-${arch}"
     log "pre-built binary tarball ($bin_name.tar.gz)"
     mkdir -p "$DIST" "$BUILD/bin-tar"
     stage_dir="$BUILD/bin-tar/$bin_name"
     rm -rf "$stage_dir"
-    mkdir -p "$stage_dir/packaging"
+    mkdir -p "$stage_dir"
 
     install -m 0755 "$BIN" "$stage_dir/ward"
-    have strip && strip --strip-unneeded "$stage_dir/ward" 2>/dev/null || true
+    if [ "${BIN_STRIPPED:-0}" != "1" ] && ! is_cross && have strip; then
+        strip --strip-unneeded "$stage_dir/ward" 2>/dev/null || true
+    fi
     install -m 0755 "$ROOT/install.sh" "$stage_dir/install.sh"
-    cp -a "$ROOT/data" "$stage_dir/data"
-    [ -d "$ROOT/po" ] && cp -a "$ROOT/po" "$stage_dir/po"
-    [ -f "$ROOT/packaging/msgfmt.py" ] && install -m 0644 "$ROOT/packaging/msgfmt.py" "$stage_dir/packaging/msgfmt.py"
+    if [ "$HEADLESS" = "1" ]; then
+        mkdir -p "$stage_dir/data"
+        [ -f "$ROOT/data/ward.1" ] && install -m 0644 "$ROOT/data/ward.1" "$stage_dir/data/ward.1"
+        [ -d "$ROOT/data/completions" ] && cp -a "$ROOT/data/completions" "$stage_dir/data/completions"
+    else
+        mkdir -p "$stage_dir/packaging"
+        cp -a "$ROOT/data" "$stage_dir/data"
+        [ -d "$ROOT/po" ] && cp -a "$ROOT/po" "$stage_dir/po"
+        [ -f "$ROOT/packaging/msgfmt.py" ] && install -m 0644 "$ROOT/packaging/msgfmt.py" "$stage_dir/packaging/msgfmt.py"
+        [ -d "$ROOT/LICENSES" ] && cp -a "$ROOT/LICENSES" "$stage_dir/LICENSES"
+    fi
     for f in LICENSE THIRD_PARTY_NOTICES.md README.md CHANGELOG.md; do
         [ -f "$ROOT/$f" ] && install -m 0644 "$ROOT/$f" "$stage_dir/$f"
     done
-    [ -d "$ROOT/LICENSES" ] && cp -a "$ROOT/LICENSES" "$stage_dir/LICENSES"
 
     tar -C "$BUILD/bin-tar" -czf "$DIST/$bin_name.tar.gz" "$bin_name"
     log "  -> dist/$bin_name.tar.gz   (unpack and run: sudo ./install.sh — no Rust/Cargo needed)"
@@ -172,12 +422,12 @@ build_bin_tar() {
 
 # ---------------------------------------------------------------------------------------------- Debian / Ubuntu
 deb_arch() {
-    case "$(uname -m)" in
-        x86_64|amd64)  echo amd64 ;;
-        aarch64|arm64) echo arm64 ;;
-        armv7l)        echo armhf ;;
-        riscv64)       echo riscv64 ;;
-        *)             uname -m ;;
+    case "$(effective_triple)" in
+        x86_64-*)  echo amd64 ;;
+        aarch64-*) echo arm64 ;;
+        armv7-*)   echo armhf ;;
+        riscv64-*) echo riscv64 ;;
+        *)         uname -m ;;
     esac
 }
 
@@ -186,13 +436,32 @@ build_deb() {
     build_host_bin
     local arch size root
     arch=$(deb_arch)
-    log "deb ($arch)"
-    root="$BUILD/deb/${NAME}_${DEBVER}_${arch}"
+    log "deb ($PKGNAME, $arch)"
+    root="$BUILD/deb/${PKGNAME}_${DEBVER}_${arch}"
     stage "$root" /usr
     mkdir -p "$root/DEBIAN" "$DIST"
     size=$(du -sk "$root" | awk '{print $1}')
-    cat > "$root/DEBIAN/control" <<CTL
-Package: $NAME
+    if [ "$HEADLESS" = "1" ]; then
+        cat > "$root/DEBIAN/control" <<CTL
+Package: $PKGNAME
+Version: $DEBVER
+Section: net
+Priority: optional
+Architecture: $arch
+Installed-Size: $size
+Maintainer: $MAINT
+Homepage: $URL
+Provides: $NAME
+Conflicts: $NAME
+Replaces: $NAME
+Depends: libc6
+Recommends: gnupg2 | gnupg
+Description: $HEADLESS_DESC
+ $HEADLESS_LONGDESC
+CTL
+    else
+        cat > "$root/DEBIAN/control" <<CTL
+Package: $PKGNAME
 Version: $DEBVER
 Section: net
 Priority: optional
@@ -205,10 +474,11 @@ Recommends: gnupg2 | gnupg, pipewire-bin | pulseaudio-utils, xdg-desktop-portal
 Description: $DESC
  $LONGDESC
 CTL
-    printf '#!/bin/sh\nset -e\n%s\n' "$POST_COMMON" > "$root/DEBIAN/postinst"
-    printf '#!/bin/sh\nset -e\n%s\n' "$POSTRM_COMMON" > "$root/DEBIAN/postrm"
-    chmod 0755 "$root/DEBIAN/postinst" "$root/DEBIAN/postrm"
-    local out="$DIST/${NAME}_${DEBVER}_${arch}.deb"
+        printf '#!/bin/sh\nset -e\n%s\n' "$POST_COMMON" > "$root/DEBIAN/postinst"
+        printf '#!/bin/sh\nset -e\n%s\n' "$POSTRM_COMMON" > "$root/DEBIAN/postrm"
+        chmod 0755 "$root/DEBIAN/postinst" "$root/DEBIAN/postrm"
+    fi
+    local out="$DIST/${PKGNAME}_${DEBVER}_${arch}.deb"
     python3 "$ROOT/packaging/mkdeb.py" "$root" "$out"
     log "  -> dist/$(basename "$out")   (install: sudo apt install ./dist/$(basename "$out"))"
 }
@@ -281,6 +551,7 @@ SPEC
 
 build_rpm() {
     recipe_rpm
+    is_cross && skip "cross-building rpm is not supported; use dist/recipes/$NAME.spec natively on target arch"
     have rpmbuild || skip "rpmbuild not found (dnf install rpm-build, or: ./package.sh --container --rpm); spec written to dist/recipes/$NAME.spec"
     log "rpm"
     build_tar
@@ -320,7 +591,7 @@ recipe_arch() {
         echo "pkgver=$PLAINVER"
         echo "pkgrel=1"
         echo "pkgdesc=\"$DESC\""
-        echo "arch=('x86_64' 'aarch64')"
+        echo "arch=('x86_64' 'aarch64' 'armv7h')"
         echo "url=\"$URL\""
         echo "license=('MIT')"
         printf "depends=("; printf "'%s' " "${ARCH_DEPENDS[@]}"; echo ")"
@@ -347,21 +618,28 @@ build_arch() {
     have python3 || skip "python3 not found, cannot build the Arch package"
     build_host_bin
     local arch
-    arch=$(uname -m)
-    log "arch ($arch)"
-    local root="$BUILD/arch/${NAME}-$VERSION"
+    arch=$(arch_pkg_arch)
+    log "arch ($PKGNAME, $arch)"
+    local root="$BUILD/arch/${PKGNAME}-$VERSION-$arch"
     stage "$root" /usr
-    mkdir -p "$BUILD/arch" "$DIST" "$root/usr/share/licenses/$NAME"
-    cp LICENSE "$root/usr/share/licenses/$NAME/LICENSE"
-    printf 'post_install() {\n%s\n}\npost_upgrade() { post_install; }\npost_remove() {\n%s\n}\n' \
-        "$POST_COMMON" "$POSTRM_COMMON" > "$BUILD/arch/ward.install"
+    mkdir -p "$BUILD/arch" "$DIST" "$root/usr/share/licenses/$PKGNAME"
+    cp LICENSE "$root/usr/share/licenses/$PKGNAME/LICENSE"
     local args=() d
-    for d in "${ARCH_DEPENDS[@]}"; do args+=(--depend "$d"); done
-    for d in "${ARCH_OPTDEPENDS[@]}"; do args+=(--optdepend "$d"); done
-    python3 "$ROOT/packaging/mkarch.py" "$root" "$DIST/$NAME-$PLAINVER-1-Arch-$arch.pkg.tar.xz" \
-        --name "$NAME" --version "$PLAINVER" --arch "$arch" --desc "$DESC" --url "$URL" --packager "$MAINT" \
-        "${args[@]}" --install "$BUILD/arch/ward.install" >/dev/null
-    log "  -> dist/$NAME-$PLAINVER-1-Arch-$arch.pkg.tar.xz   (install: sudo pacman -U ...)"
+    if [ "$HEADLESS" = "1" ]; then
+        args+=(--depend glibc --optdepend 'gnupg: OpenPGP encryption')
+        python3 "$ROOT/packaging/mkarch.py" "$root" "$DIST/$PKGNAME-$PLAINVER-1-Arch-$arch.pkg.tar.xz" \
+            --name "$PKGNAME" --version "$PLAINVER" --arch "$arch" --desc "$HEADLESS_DESC" --url "$URL" --packager "$MAINT" \
+            "${args[@]}" >/dev/null
+    else
+        printf 'post_install() {\n%s\n}\npost_upgrade() { post_install; }\npost_remove() {\n%s\n}\n' \
+            "$POST_COMMON" "$POSTRM_COMMON" > "$BUILD/arch/ward.install"
+        for d in "${ARCH_DEPENDS[@]}"; do args+=(--depend "$d"); done
+        for d in "${ARCH_OPTDEPENDS[@]}"; do args+=(--optdepend "$d"); done
+        python3 "$ROOT/packaging/mkarch.py" "$root" "$DIST/$PKGNAME-$PLAINVER-1-Arch-$arch.pkg.tar.xz" \
+            --name "$PKGNAME" --version "$PLAINVER" --arch "$arch" --desc "$DESC" --url "$URL" --packager "$MAINT" \
+            "${args[@]}" --install "$BUILD/arch/ward.install" >/dev/null
+    fi
+    log "  -> dist/$PKGNAME-$PLAINVER-1-Arch-$arch.pkg.tar.xz   (install: sudo pacman -U ...)"
 }
 
 # ---------------------------------------------------------------------------------------------- Void
@@ -421,7 +699,7 @@ pkgver=$ALPVER
 pkgrel=0
 pkgdesc="$DESC"
 url="$URL"
-arch="x86_64 aarch64"
+arch="x86_64 aarch64 armv7"
 license="MIT"
 depends="gtk4.0 libadwaita"
 makedepends="cargo rust pkgconf gtk4.0-dev libadwaita-dev"
@@ -466,7 +744,7 @@ S="${WORKDIR}/${MY_P}"
 
 LICENSE="MIT"
 SLOT="0"
-KEYWORDS="~amd64 ~arm64"
+KEYWORDS="~amd64 ~arm64 ~arm"
 IUSE="gpg"
 
 BDEPEND=">=virtual/rust-1.88 virtual/pkgconfig"
@@ -672,6 +950,7 @@ build_flatpak() {
     local manifest=$ROOT/packaging/flatpak/$APPID.json
     mkdir -p "$DIST/recipes/flatpak" "$BUILD/flatpak"
     cp "$ROOT"/packaging/flatpak/*.json "$DIST/recipes/flatpak/"
+    is_cross && skip "cross-building flatpak is not supported; build natively on target arch"
     have flatpak-builder || skip "flatpak-builder not found; manifest copied to dist/recipes/flatpak/"
     local install_deps=()
     if flatpak remote-list --columns=name 2>/dev/null | grep -qx flathub; then
@@ -755,6 +1034,7 @@ build_appimage_container() {
 
 build_appimage() {
     [ "$(uname -s)" = Linux ] || skip "AppImages are built on Linux"
+    is_cross && skip "cross-building AppImage is not supported (requires native ldd / gdk-pixbuf-query-loaders)"
     local why
     why=$(appimage_blocker)
     if [ -n "${APPIMAGE_CONTAINER:-}" ] || [ -n "$why" ]; then
@@ -780,6 +1060,19 @@ build_appimage() {
     cat "$runtime" "$BUILD/appimage/image.squashfs" > "$out"
     chmod 755 "$out"
     log "  -> dist/$(basename "$out")   ($(du -h "$out" | cut -f1); run: chmod +x $(basename "$out") && ./$(basename "$out"))"
+}
+
+# ---------------------------------------------------------------------------------------------- ARM / Raspberry Pi
+build_arm64_suite() {
+    log "ARM64 / Raspberry Pi 64-bit suite (sequential: full GTK4, then headless)"
+    PKG_CHILD=1 bash "$ROOT/package.sh" --target arm64 bin-tar deb arch
+    PKG_CHILD=1 bash "$ROOT/package.sh" --target arm64 --headless bin-tar deb
+}
+
+build_armhf_suite() {
+    log "ARMv7 (armhf) / Raspberry Pi 32-bit suite (sequential: headless, then full GTK4)"
+    PKG_CHILD=1 bash "$ROOT/package.sh" --target armhf --headless bin-tar deb
+    PKG_CHILD=1 bash "$ROOT/package.sh" --target armhf bin-tar deb arch
 }
 
 # ---------------------------------------------------------------------------------------------- Recipes
@@ -810,22 +1103,34 @@ Usage: ./package.sh [options]
   --netbsd      NetBSD pkgsrc package
   --flatpak     Flatpak bundle (needs flatpak-builder) and manifest
   --appimage    AppImage (native Rust + GTK 4/libadwaita; uses podman/docker container on non-Debian hosts)
+  --arm, --rpi  ARM64 / Raspberry Pi packages (sequential: GTK4 .deb/.tar.gz/Arch + headless .deb/.tar.gz)
+  --armhf       ARMv7 32-bit (armhf) packages (sequential: headless + GTK4 .deb/.tar.gz/Arch)
+  --target ARCH Cross-compile target: arm64/aarch64, armhf/armv7, x86_64/amd64, or a Rust triple
+  --headless    Build zero-GTK ward-headless (--no-default-features, GLIBC <= 2.36 for ARM)
   --recipes     only the recipes in dist/recipes/
   --container   build inside a Fedora container (podman/docker), e.g. --container --rpm
   --version V   set the version everywhere first (Cargo.toml, man page, metainfo, CHANGELOG)
   --clean       remove dist/ and build/
   --help, -h    this message
 
-Plain names work too (./package.sh deb rpm arch). Output: $DIST/
+Plain names work too (./package.sh deb rpm arch, ./package.sh arm). Output: $DIST/
 HELP
 }
 
 release_files() {
     local f
-    for f in "$DIST/$SRCNAME.tar.gz" "$DIST/$NAME-$VERSION-linux-"*.tar.gz \
-             "$DIST/${NAME}_${DEBVER}_"*.deb "$DIST/$NAME-$DEBVER"-1.*.rpm \
-             "$DIST/$NAME-$PLAINVER"-1-*.pkg.tar.* "$DIST/$NAME-${PLAINVER}"_1.*.xbps "$DIST/$NAME-$PLAINVER.pkg" \
-             "$DIST/$NAME-$VERSION.flatpak" "$DIST/$NAME-$VERSION"-*.AppImage; do
+    for f in "$DIST/$SRCNAME.tar.gz" \
+             "$DIST/$NAME-$VERSION-linux-"*.tar.gz \
+             "$DIST/$NAME-headless-$VERSION-linux-"*.tar.gz \
+             "$DIST/${NAME}_${DEBVER}_"*.deb \
+             "$DIST/${NAME}-headless_${DEBVER}_"*.deb \
+             "$DIST/$NAME-$DEBVER"-1.*.rpm \
+             "$DIST/$NAME-$PLAINVER"-1-*.pkg.tar.* \
+             "$DIST/$NAME-headless-$PLAINVER"-1-*.pkg.tar.* \
+             "$DIST/$NAME-${PLAINVER}"_1.*.xbps \
+             "$DIST/$NAME-$PLAINVER.pkg" \
+             "$DIST/$NAME-$VERSION.flatpak" \
+             "$DIST/$NAME-$VERSION"-*.AppImage; do
         case "$f" in
             *-debuginfo-*|*-debugsource-*) continue ;;
         esac
@@ -894,29 +1199,37 @@ if [ "$container" -eq 1 ]; then
 fi
 
 if [ "${targets[0]}" = all ]; then
-    built=(); skipped=(); failed=()
-    build_host_bin
-    build_tar || { warn "tarball failed"; failed+=(tar); }
-    export PKG_TAR_DONE=1 PKG_BIN_DONE=1 PKG_CHILD=1
-    for t in bin-tar deb rpm arch void alpine gentoo freebsd openbsd netbsd flatpak appimage recipes; do
-        set +e
-        bash "$ROOT/package.sh" "$t"
-        rc=$?
-        set -e
-        case $rc in
-            0) built+=("$t") ;;
-            3) skipped+=("$t") ;;
-            *) failed+=("$t") ;;
-        esac
-    done
-    log "built:   tar ${built[*]:-}"
-    [ ${#skipped[@]} -eq 0 ] || log "skipped: ${skipped[*]}  (their recipes are in dist/recipes/)"
-    if [ ${#failed[@]} -gt 0 ]; then
-        echo "FAILED:  ${failed[*]}" >&2
-        exit 1
+    if is_cross || [ "$HEADLESS" = "1" ]; then
+        if [ "$HEADLESS" = "1" ]; then
+            targets=(bin-tar deb)
+        else
+            targets=(bin-tar deb arch)
+        fi
+    else
+        built=(); skipped=(); failed=()
+        build_host_bin
+        build_tar || { warn "tarball failed"; failed+=(tar); }
+        export PKG_TAR_DONE=1 PKG_BIN_DONE=1 PKG_CHILD=1
+        for t in bin-tar deb rpm arch void alpine gentoo freebsd openbsd netbsd flatpak appimage recipes; do
+            set +e
+            bash "$ROOT/package.sh" "$t"
+            rc=$?
+            set -e
+            case $rc in
+                0) built+=("$t") ;;
+                3) skipped+=("$t") ;;
+                *) failed+=("$t") ;;
+            esac
+        done
+        log "built:   tar ${built[*]:-}"
+        [ ${#skipped[@]} -eq 0 ] || log "skipped: ${skipped[*]}  (their recipes are in dist/recipes/)"
+        if [ ${#failed[@]} -gt 0 ]; then
+            echo "FAILED:  ${failed[*]}" >&2
+            exit 1
+        fi
+        summary
+        exit 0
     fi
-    summary
-    exit 0
 fi
 
 for t in "${targets[@]}"; do
@@ -935,8 +1248,13 @@ for t in "${targets[@]}"; do
         flatpak) build_flatpak ;;
         appimage) build_appimage ;;
         appimage-deps) echo "${APPIMAGE_DEB_DEPS//$'\n'/ }"; exit 0 ;;
+        arm|rpi|arm64) build_arm64_suite ;;
+        armhf) build_armhf_suite ;;
         recipes) build_recipes ;;
-        clean) rm -rf "$DIST" "$BUILD"; log "removed dist/ and build/" ;;
+        clean)
+            rm -rf "$DIST" "$BUILD" 2>/dev/null || { have podman && podman unshare rm -rf "$DIST" "$BUILD"; }
+            log "removed dist/ and build/"
+            ;;
         *) echo "unknown target: $t (see ./package.sh --help)" >&2; exit 2 ;;
     esac
 done

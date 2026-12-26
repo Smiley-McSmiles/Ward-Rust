@@ -2,7 +2,9 @@
 
 use std::process::Command;
 
+#[cfg(feature = "gui")]
 use gtk4 as gtk;
+#[cfg(feature = "gui")]
 use libadwaita as adw;
 
 #[derive(Debug, Clone)]
@@ -15,44 +17,61 @@ pub struct FeatureReport {
 }
 
 pub fn features() -> Vec<FeatureReport> {
-    let gtk_ver = format!(
-        "{}.{}.{}",
-        gtk::major_version(),
-        gtk::minor_version(),
-        gtk::micro_version()
-    );
-    let adw_ready = gtk::is_initialized() || adw::init().is_ok();
-    let adw_ver = if adw_ready {
-        format!(
-            "{}.{}.{}",
-            adw::major_version(),
-            adw::minor_version(),
-            adw::micro_version()
-        )
-    } else {
-        "installed (no display initialized)".to_string()
-    };
-
     let gpg_path = find_program("gpg").or_else(|| find_program("gpg2"));
     let audio_player = ["pw-play", "paplay", "gst-play-1.0", "ogg123"]
         .into_iter()
         .find_map(|bin| find_program(bin).map(|p| format!("{bin} ({p})")));
 
-    vec![
-        FeatureReport {
+    let mut list = Vec::new();
+
+    #[cfg(feature = "gui")]
+    {
+        let gtk_ver = format!(
+            "{}.{}.{}",
+            gtk::major_version(),
+            gtk::minor_version(),
+            gtk::micro_version()
+        );
+        let adw_ready = gtk::is_initialized() || adw::init().is_ok();
+        let adw_ver = if adw_ready {
+            format!(
+                "{}.{}.{}",
+                adw::major_version(),
+                adw::minor_version(),
+                adw::micro_version()
+            )
+        } else {
+            "installed (no display initialized)".to_string()
+        };
+
+        list.push(FeatureReport {
             key: "gtk",
             title: "GTK 4 (native)",
             available: true,
             detail: gtk_ver,
             required: true,
-        },
-        FeatureReport {
+        });
+        list.push(FeatureReport {
             key: "adw",
             title: "Libadwaita (native)",
             available: true,
             detail: adw_ver,
             required: true,
-        },
+        });
+    }
+
+    #[cfg(not(feature = "gui"))]
+    {
+        list.push(FeatureReport {
+            key: "gui",
+            title: "Desktop GUI (GTK 4 / Libadwaita)",
+            available: false,
+            detail: "headless build (--headless / --mcp / --api / --setup-agent)".to_string(),
+            required: false,
+        });
+    }
+
+    list.extend([
         FeatureReport {
             key: "sqlite",
             title: "SQLite 3 + FTS5 (bundled rusqlite)",
@@ -137,7 +156,8 @@ pub fn features() -> Vec<FeatureReport> {
             detail: audio_player.unwrap_or_else(|| "install pipewire or pulseaudio-utils".to_string()),
             required: false,
         },
-    ]
+    ]);
+    list
 }
 
 fn rusqlite_version() -> String {
@@ -158,8 +178,16 @@ fn find_program(bin: &str) -> Option<String> {
 pub fn report() -> String {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
+    let variant = if cfg!(feature = "gui") {
+        "Rust"
+    } else {
+        "Rust, headless"
+    };
     let mut lines = vec![
-        format!("Ward v{} (Rust) on {os}/{arch}", env!("CARGO_PKG_VERSION")),
+        format!(
+            "Ward v{} ({variant}) on {os}/{arch}",
+            env!("CARGO_PKG_VERSION")
+        ),
         format!("App ID: {}", ward_core::APP_ID),
         String::new(),
     ];

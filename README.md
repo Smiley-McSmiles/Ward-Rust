@@ -48,9 +48,10 @@ Ward-Rust runs on any Linux distribution and on FreeBSD, OpenBSD, and NetBSD wit
 
 | System | How |
 | --- | --- |
-| Debian 13+, Ubuntu 24.04+, Mint 22+, Pop!_OS | `sudo apt install ./ward_1.2.0_amd64.deb` |
+| Debian 13+, Ubuntu 24.04+, Mint 22+, Pop!_OS | `sudo apt install ./ward_1.2.0_amd64.deb` (or `_arm64.deb` / `_armhf.deb` on ARM) |
+| Raspberry Pi OS Lite / Headless ARM (Bookworm 12+ & Trixie 13+) | `sudo apt install ./ward-headless_1.2.0_arm64.deb` (or `_armhf.deb`; zero GTK deps, installs `/usr/bin/ward`) |
 | Fedora 40+, RHEL 10, openSUSE | `sudo dnf install ./ward-1.2.0-1.x86_64.rpm` (`zypper install` on openSUSE) |
-| Arch, Manjaro, EndeavourOS | `sudo pacman -U ward-1.2.0-1-x86_64.pkg.tar.xz`, or the `PKGBUILD` in `dist/recipes/arch/` |
+| Arch, Manjaro, EndeavourOS, Arch Linux ARM | `sudo pacman -U ward-1.2.0-1-Arch-x86_64.pkg.tar.xz` (or `-aarch64` / `-armv7h`), or the `PKGBUILD` in `dist/recipes/arch/` |
 | Flatpak | `flatpak install --user ward-1.2.0.flatpak` (or build from `packaging/flatpak/`) |
 | AppImage | `chmod +x ward-1.2.0-x86_64.AppImage && ./ward-1.2.0-x86_64.AppImage` |
 | Void | `./package.sh void` (`xbps-install -R dist ward`), or `dist/recipes/void/template` |

@@ -18,6 +18,7 @@ SRC=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PREFIX=/usr/local
 MANDIR=""
 BINARY=""
+HEADLESS=0
 REBUILD=0
 INSTALL_DEPS=0
 NO_DEPS=0
@@ -53,6 +54,7 @@ Usage: ./install.sh [options]
   --prefix DIR       Install prefix (default: /usr/local)
   --mandir DIR       Man page directory (default: PREFIX/share/man/man1)
   --binary PATH      Install a pre-built ward binary instead of building
+  --headless         Build/install headless mode (no GTK 4 / Libadwaita or desktop files)
   --rebuild          Force cargo build --release even if target/release/ward exists
   --install-deps     Install distro GTK 4 / libadwaita / build dependencies first
   -y, --yes          Assume yes to prompts
@@ -78,6 +80,7 @@ while [ $# -gt 0 ]; do
         --mandir=*)         MANDIR=${1#*=}; shift ;;
         --binary)           [ $# -ge 2 ] || die "--binary needs a path"; BINARY=$2; shift 2 ;;
         --binary=*)         BINARY=${1#*=}; shift ;;
+        --headless)         HEADLESS=1; shift ;;
         --rebuild)          REBUILD=1; shift ;;
         --install-deps)     INSTALL_DEPS=1; shift ;;
         --no-deps)          NO_DEPS=1; shift ;;
@@ -445,14 +448,16 @@ check_system_build_deps() {
     if ! have cc && ! have gcc && ! have clang; then
         missing_sys="${missing_sys:+$missing_sys, }C compiler (cc/gcc)"
     fi
-    if ! have pkg-config; then
-        missing_sys="${missing_sys:+$missing_sys, }pkg-config"
-    else
-        for pc in glib-2.0 gtk4 libadwaita-1; do
-            if ! pkg-config --exists "$pc" 2>/dev/null; then
-                missing_sys="${missing_sys:+$missing_sys, }$pc"
-            fi
-        done
+    if [ "$HEADLESS" -eq 0 ]; then
+        if ! have pkg-config; then
+            missing_sys="${missing_sys:+$missing_sys, }pkg-config"
+        else
+            for pc in glib-2.0 gtk4 libadwaita-1; do
+                if ! pkg-config --exists "$pc" 2>/dev/null; then
+                    missing_sys="${missing_sys:+$missing_sys, }$pc"
+                fi
+            done
+        fi
     fi
     [ -z "$missing_sys" ] && return 0
 
@@ -464,14 +469,16 @@ check_system_build_deps() {
         if ! have cc && ! have gcc && ! have clang; then
             missing_sys="${missing_sys:+$missing_sys, }C compiler (cc/gcc)"
         fi
-        if ! have pkg-config; then
-            missing_sys="${missing_sys:+$missing_sys, }pkg-config"
-        else
-            for pc in glib-2.0 gtk4 libadwaita-1; do
-                if ! pkg-config --exists "$pc" 2>/dev/null; then
-                    missing_sys="${missing_sys:+$missing_sys, }$pc"
-                fi
-            done
+        if [ "$HEADLESS" -eq 0 ]; then
+            if ! have pkg-config; then
+                missing_sys="${missing_sys:+$missing_sys, }pkg-config"
+            else
+                for pc in glib-2.0 gtk4 libadwaita-1; do
+                    if ! pkg-config --exists "$pc" 2>/dev/null; then
+                        missing_sys="${missing_sys:+$missing_sys, }$pc"
+                    fi
+                done
+            fi
         fi
         [ -z "$missing_sys" ] && return 0
     fi
@@ -543,12 +550,17 @@ build_or_find_binary() {
         offline_flag="--offline"
     fi
 
-    info "Building Ward release binary (cargo build --release --locked $offline_flag -p ward-gtk)..."
+    feature_flag=""
+    if [ "$HEADLESS" -eq 1 ]; then
+        feature_flag="--no-default-features"
+    fi
+
+    info "Building Ward release binary (cargo build --release --locked $offline_flag -p ward-gtk $feature_flag)..."
     if [ -n "${SUDO_USER:-}" ] && [ "$(id -u)" -eq 0 ]; then
         # Avoid creating root-owned target/ files when invoked via sudo.
-        su -s /bin/sh "$SUDO_USER" -c "PATH='$cargo_dir:'\"\$PATH\" cd '$SRC' && '$cargo_bin' build --release --locked $offline_flag -p ward-gtk"
+        su -s /bin/sh "$SUDO_USER" -c "PATH='$cargo_dir:'\"\$PATH\" cd '$SRC' && '$cargo_bin' build --release --locked $offline_flag -p ward-gtk $feature_flag"
     else
-        (cd "$SRC" && "$cargo_bin" build --release --locked $offline_flag -p ward-gtk)
+        (cd "$SRC" && "$cargo_bin" build --release --locked $offline_flag -p ward-gtk $feature_flag)
     fi
 
     [ -x "$default_bin" ] || die "build finished but $default_bin was not produced"
@@ -566,13 +578,22 @@ check_writable() {
     fi
 }
 
+# Auto-detect headless pre-built tarball (no desktop entry bundled).
+if [ "$HEADLESS" -eq 0 ] && [ ! -f "$SRC/data/$APPID.desktop" ] && [ -x "$SRC/ward" ]; then
+    HEADLESS=1
+fi
+
 check_writable
 build_or_find_binary
 
 # ----------------------------------------------------------------------------
 # Install files
 # ----------------------------------------------------------------------------
-info "Installing Ward into $D$PREFIX..."
+if [ "$HEADLESS" -eq 1 ]; then
+    info "Installing Ward (headless) into $D$PREFIX..."
+else
+    info "Installing Ward into $D$PREFIX..."
+fi
 
 # If upgrading in-place over Python Ward, remove stale Python package files.
 if [ -z "$D" ] && [ -d "$PREFIX/lib/ward" ]; then
@@ -584,55 +605,63 @@ fi
 mkdir -p "$D$BINDIR"
 install -m 0755 "$BINARY" "$D$BINDIR/ward"
 
-# 2. Desktop entry (patch Exec=ward to $BINDIR/ward so user-prefix installs launch cleanly)
-mkdir -p "$D$SHAREDIR/applications"
-sed "s|^Exec=ward|Exec=$BINDIR/ward|" \
-    "$SRC/data/$APPID.desktop" > "$D$SHAREDIR/applications/$APPID.desktop"
-chmod 0644 "$D$SHAREDIR/applications/$APPID.desktop"
-
-# 3. AppStream metainfo
-mkdir -p "$D$SHAREDIR/metainfo"
-install -m 0644 "$SRC/data/$APPID.metainfo.xml" "$D$SHAREDIR/metainfo/$APPID.metainfo.xml"
-
-# 4. Icons (hicolor theme + pixmaps + private fallback under share/ward/icons)
-for f in $(cd "$SRC/data/icons/hicolor" && find . -type f); do
-    rel=${f#./}
-    dir=$(dirname "$rel")
-    mkdir -p "$D$SHAREDIR/icons/hicolor/$dir" "$D$SHAREDIR/ward/icons/hicolor/$dir"
-    install -m 0644 "$SRC/data/icons/hicolor/$rel" "$D$SHAREDIR/icons/hicolor/$rel"
-    install -m 0644 "$SRC/data/icons/hicolor/$rel" "$D$SHAREDIR/ward/icons/hicolor/$rel"
-done
-if [ -f "$SRC/data/icons/hicolor/128x128/apps/$APPID.png" ]; then
-    mkdir -p "$D$SHAREDIR/pixmaps"
-    install -m 0644 "$SRC/data/icons/hicolor/128x128/apps/$APPID.png" "$D$SHAREDIR/pixmaps/$APPID.png"
-fi
-
-# 5. Notification & call sounds
-if [ -d "$SRC/data/sounds" ]; then
-    mkdir -p "$D$SHAREDIR/ward/sounds"
-    for s in "$SRC"/data/sounds/*.oga; do
-        [ -f "$s" ] || continue
-        install -m 0644 "$s" "$D$SHAREDIR/ward/sounds/$(basename "$s")"
-    done
-    if [ -f "$SRC/LICENSES/sound-theme-freedesktop-CREDITS.txt" ]; then
-        install -m 0644 "$SRC/LICENSES/sound-theme-freedesktop-CREDITS.txt" \
-            "$D$SHAREDIR/ward/sounds/CREDITS.txt"
+if [ "$HEADLESS" -eq 0 ]; then
+    # 2. Desktop entry (patch Exec=ward to $BINDIR/ward so user-prefix installs launch cleanly)
+    if [ -f "$SRC/data/$APPID.desktop" ]; then
+        mkdir -p "$D$SHAREDIR/applications"
+        sed "s|^Exec=ward|Exec=$BINDIR/ward|" \
+            "$SRC/data/$APPID.desktop" > "$D$SHAREDIR/applications/$APPID.desktop"
+        chmod 0644 "$D$SHAREDIR/applications/$APPID.desktop"
     fi
-fi
 
-# 6. Translations (.po -> .mo)
-if [ -d "$SRC/po" ]; then
-    for po in "$SRC"/po/*.po; do
-        [ -f "$po" ] || continue
-        lang=$(basename "$po" .po)
-        mo_dir="$D$SHAREDIR/locale/$lang/LC_MESSAGES"
-        mkdir -p "$mo_dir"
-        if have msgfmt; then
-            msgfmt -o "$mo_dir/ward.mo" "$po"
-        elif have python3 && [ -f "$SRC/packaging/msgfmt.py" ]; then
-            python3 "$SRC/packaging/msgfmt.py" "$po" "$mo_dir/ward.mo"
+    # 3. AppStream metainfo
+    if [ -f "$SRC/data/$APPID.metainfo.xml" ]; then
+        mkdir -p "$D$SHAREDIR/metainfo"
+        install -m 0644 "$SRC/data/$APPID.metainfo.xml" "$D$SHAREDIR/metainfo/$APPID.metainfo.xml"
+    fi
+
+    # 4. Icons (hicolor theme + pixmaps + private fallback under share/ward/icons)
+    if [ -d "$SRC/data/icons/hicolor" ]; then
+        for f in $(cd "$SRC/data/icons/hicolor" && find . -type f); do
+            rel=${f#./}
+            dir=$(dirname "$rel")
+            mkdir -p "$D$SHAREDIR/icons/hicolor/$dir" "$D$SHAREDIR/ward/icons/hicolor/$dir"
+            install -m 0644 "$SRC/data/icons/hicolor/$rel" "$D$SHAREDIR/icons/hicolor/$rel"
+            install -m 0644 "$SRC/data/icons/hicolor/$rel" "$D$SHAREDIR/ward/icons/hicolor/$rel"
+        done
+        if [ -f "$SRC/data/icons/hicolor/128x128/apps/$APPID.png" ]; then
+            mkdir -p "$D$SHAREDIR/pixmaps"
+            install -m 0644 "$SRC/data/icons/hicolor/128x128/apps/$APPID.png" "$D$SHAREDIR/pixmaps/$APPID.png"
         fi
-    done
+    fi
+
+    # 5. Notification & call sounds
+    if [ -d "$SRC/data/sounds" ]; then
+        mkdir -p "$D$SHAREDIR/ward/sounds"
+        for s in "$SRC"/data/sounds/*.oga; do
+            [ -f "$s" ] || continue
+            install -m 0644 "$s" "$D$SHAREDIR/ward/sounds/$(basename "$s")"
+        done
+        if [ -f "$SRC/LICENSES/sound-theme-freedesktop-CREDITS.txt" ]; then
+            install -m 0644 "$SRC/LICENSES/sound-theme-freedesktop-CREDITS.txt" \
+                "$D$SHAREDIR/ward/sounds/CREDITS.txt"
+        fi
+    fi
+
+    # 6. Translations (.po -> .mo)
+    if [ -d "$SRC/po" ]; then
+        for po in "$SRC"/po/*.po; do
+            [ -f "$po" ] || continue
+            lang=$(basename "$po" .po)
+            mo_dir="$D$SHAREDIR/locale/$lang/LC_MESSAGES"
+            mkdir -p "$mo_dir"
+            if have msgfmt; then
+                msgfmt -o "$mo_dir/ward.mo" "$po"
+            elif have python3 && [ -f "$SRC/packaging/msgfmt.py" ]; then
+                python3 "$SRC/packaging/msgfmt.py" "$po" "$mo_dir/ward.mo"
+            fi
+        done
+    fi
 fi
 
 # 7. Man page
@@ -655,24 +684,26 @@ if [ -f "$SRC/data/completions/ward.fish" ]; then
     install -m 0644 "$SRC/data/completions/ward.fish" "$D$SHAREDIR/fish/vendor_completions.d/ward.fish"
 fi
 
-# 9. Systemd user service & runit service
-if [ "${WARD_NO_SYSTEMD:-0}" != "1" ] && [ -f "$SRC/data/init/ward.service" ]; then
-    mkdir -p "$D$PREFIX/lib/systemd/user"
-    sed "s|@BINDIR@|$BINDIR|g" "$SRC/data/init/ward.service" > "$D$PREFIX/lib/systemd/user/ward.service"
-    chmod 0644 "$D$PREFIX/lib/systemd/user/ward.service"
-fi
-if [ -d "$SRC/data/init/runit" ]; then
-    mkdir -p "$D$SHAREDIR/ward/runit/log"
-    sed "s|@BINDIR@|$BINDIR|g" "$SRC/data/init/runit/run" > "$D$SHAREDIR/ward/runit/run"
-    chmod 0755 "$D$SHAREDIR/ward/runit/run"
-    if [ -f "$SRC/data/init/runit/log/run" ]; then
-        install -m 0755 "$SRC/data/init/runit/log/run" "$D$SHAREDIR/ward/runit/log/run"
+# 9. Systemd user service & runit service (GUI background daemon; skipped in headless mode)
+if [ "$HEADLESS" -eq 0 ]; then
+    if [ "${WARD_NO_SYSTEMD:-0}" != "1" ] && [ -f "$SRC/data/init/ward.service" ]; then
+        mkdir -p "$D$PREFIX/lib/systemd/user"
+        sed "s|@BINDIR@|$BINDIR|g" "$SRC/data/init/ward.service" > "$D$PREFIX/lib/systemd/user/ward.service"
+        chmod 0644 "$D$PREFIX/lib/systemd/user/ward.service"
     fi
-fi
+    if [ -d "$SRC/data/init/runit" ]; then
+        mkdir -p "$D$SHAREDIR/ward/runit/log"
+        sed "s|@BINDIR@|$BINDIR|g" "$SRC/data/init/runit/run" > "$D$SHAREDIR/ward/runit/run"
+        chmod 0755 "$D$SHAREDIR/ward/runit/run"
+        if [ -f "$SRC/data/init/runit/log/run" ]; then
+            install -m 0755 "$SRC/data/init/runit/log/run" "$D$SHAREDIR/ward/runit/log/run"
+        fi
+    fi
 
-# 10. Post-install cache updates & system links
-link_system_dirs
-refresh_caches
+    # 10. Post-install cache updates & system links
+    link_system_dirs
+    refresh_caches
+fi
 
 ok "Installed Ward to $D$BINDIR/ward"
 if [ -z "$D" ]; then

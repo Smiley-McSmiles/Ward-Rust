@@ -1,40 +1,67 @@
 //! Ward GTK 4 + Libadwaita desktop frontend and unified CLI entry point.
 
+#[cfg(feature = "gui")]
 pub mod about;
+#[cfg(feature = "gui")]
 pub mod admin;
+#[cfg(feature = "gui")]
 pub mod app;
+#[cfg(feature = "gui")]
 pub mod chat;
+#[cfg(feature = "gui")]
 pub mod chatrow;
 pub mod check;
+#[cfg(feature = "gui")]
 pub mod context;
+#[cfg(feature = "gui")]
 pub mod details;
+#[cfg(feature = "gui")]
 pub mod devtools;
+#[cfg(feature = "gui")]
 pub mod dialogs;
+#[cfg(feature = "gui")]
 pub mod forms_view;
 pub mod main_helpers {
     pub use crate::check;
 }
+#[cfg(feature = "gui")]
 pub mod matrix_recovery;
+#[cfg(feature = "gui")]
 pub mod matrix_verify;
+#[cfg(feature = "gui")]
 pub mod members;
 pub mod memreport;
+#[cfg(feature = "gui")]
 pub mod models;
+#[cfg(feature = "gui")]
 pub mod prefs;
+#[cfg(feature = "gui")]
 pub mod runtime;
+#[cfg(feature = "gui")]
 pub mod sidebar;
+#[cfg(feature = "gui")]
 pub mod style;
+#[cfg(feature = "gui")]
 pub mod tools;
+#[cfg(feature = "gui")]
 pub mod tray;
+#[cfg(feature = "gui")]
 pub mod trust;
+#[cfg(feature = "gui")]
 pub mod welcome;
+#[cfg(feature = "gui")]
 pub mod widgets;
+#[cfg(feature = "gui")]
 pub mod window;
 
 use std::path::PathBuf;
 
 use clap::Parser;
-use ward_core::{Settings, WardPaths};
+#[cfg(feature = "gui")]
+use ward_core::Settings;
+use ward_core::WardPaths;
 
+#[cfg(feature = "gui")]
 pub const STYLE_CSS: &str = include_str!("../resources/style.css");
 
 #[derive(Debug, Parser)]
@@ -107,6 +134,7 @@ pub struct Cli {
     pub debug: bool,
 }
 
+#[cfg(feature = "gui")]
 fn choose_renderer(paths: &WardPaths) {
     if std::env::var_os("GSK_RENDERER").is_some_and(|v| !v.is_empty()) {
         if let Ok(r) = std::env::var("GSK_RENDERER") {
@@ -136,6 +164,7 @@ fn choose_renderer(paths: &WardPaths) {
     }
 }
 
+#[cfg(feature = "gui")]
 fn disable_unused_backends(renderer: &str) {
     let existing = std::env::var("GDK_DISABLE").unwrap_or_default();
     let mut parts: Vec<String> = existing
@@ -166,7 +195,7 @@ fn disable_unused_backends(renderer: &str) {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    if !cli.profile.is_empty() && std::env::var_os("WARD_HOME").is_none() {
+    if !cli.profile.is_empty() && std::env::var_os("WARD_HOME").is_none_or(|v| v.is_empty()) {
         let base = std::env::var_os("XDG_DATA_HOME")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
@@ -307,10 +336,23 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    choose_renderer(&paths);
-    let code = app::run(paths, cli.background, cli.quit, cli.uris)?;
-    if code != 0 {
-        std::process::exit(code);
+    #[cfg(feature = "gui")]
+    {
+        choose_renderer(&paths);
+        let code = app::run(paths, cli.background, cli.quit, cli.uris)?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        Ok(())
     }
-    Ok(())
+
+    #[cfg(not(feature = "gui"))]
+    {
+        let _ = (cli.background, cli.quit, cli.uris);
+        eprintln!(
+            "ward was built in headless mode (without GTK 4 / Libadwaita GUI).\n\
+             Run with --headless, --mcp, --api <METHOD> [JSON], --setup-agent, --check, or --help."
+        );
+        std::process::exit(1);
+    }
 }

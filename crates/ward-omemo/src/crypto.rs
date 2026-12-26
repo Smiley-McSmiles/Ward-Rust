@@ -397,22 +397,26 @@ fn skip_field(wire_type: u64, buf: &[u8], pos: &mut usize) -> Result<()> {
             Ok(())
         }
         1 => {
-            if *pos + 8 > buf.len() {
+            if pos.checked_add(8).is_none_or(|end| end > buf.len()) {
                 return Err(OmemoError::Crypto("truncated 64-bit protobuf field".into()));
             }
             *pos += 8;
             Ok(())
         }
         2 => {
-            let len = decode_varint(buf, pos)? as usize;
-            if *pos + len > buf.len() {
+            let len = usize::try_from(decode_varint(buf, pos)?)
+                .map_err(|_| OmemoError::Crypto("protobuf bytes length overflow".into()))?;
+            let end = pos
+                .checked_add(len)
+                .ok_or_else(|| OmemoError::Crypto("protobuf bytes length overflow".into()))?;
+            if end > buf.len() {
                 return Err(OmemoError::Crypto("truncated bytes protobuf field".into()));
             }
-            *pos += len;
+            *pos = end;
             Ok(())
         }
         5 => {
-            if *pos + 4 > buf.len() {
+            if pos.checked_add(4).is_none_or(|end| end > buf.len()) {
                 return Err(OmemoError::Crypto("truncated 32-bit protobuf field".into()));
             }
             *pos += 4;
@@ -423,12 +427,16 @@ fn skip_field(wire_type: u64, buf: &[u8], pos: &mut usize) -> Result<()> {
 }
 
 fn read_bytes<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
-    let len = decode_varint(buf, pos)? as usize;
-    if *pos + len > buf.len() {
+    let len = usize::try_from(decode_varint(buf, pos)?)
+        .map_err(|_| OmemoError::Crypto("protobuf length-delimited field overflow".into()))?;
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| OmemoError::Crypto("protobuf length-delimited field overflow".into()))?;
+    if end > buf.len() {
         return Err(OmemoError::Crypto("truncated protobuf length-delimited field".into()));
     }
-    let slice = &buf[*pos..*pos + len];
-    *pos += len;
+    let slice = &buf[*pos..end];
+    *pos = end;
     Ok(slice)
 }
 

@@ -276,7 +276,7 @@ pub fn collect_image_blocks(result: &Value) -> Vec<Value> {
             let Ok(meta) = std::fs::metadata(p) else {
                 continue;
             };
-            if meta.len() as usize > MAX_IMAGE_BYTES {
+            if meta.len() > MAX_IMAGE_BYTES as u64 {
                 continue;
             }
             if let Ok(bytes) = std::fs::read(p) {

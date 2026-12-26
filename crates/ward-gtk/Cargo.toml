@@ -10,14 +10,18 @@ description = "Native GTK 4 + Libadwaita desktop frontend and CLI entry point fo
 name = "ward"
 path = "src/main.rs"
 
+[features]
+default = ["gui"]
+gui = ["dep:gtk4", "dep:libadwaita"]
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
 dirs.workspace = true
-gtk4.workspace = true
+gtk4 = { workspace = true, optional = true }
 image.workspace = true
-libadwaita.workspace = true
+libadwaita = { workspace = true, optional = true }
 qrcode.workspace = true
 serde.workspace = true
 serde_json.workspace = true

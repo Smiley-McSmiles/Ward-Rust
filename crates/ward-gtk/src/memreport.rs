@@ -1,14 +1,18 @@
 //! Memory breakdown report (`ward --memory-report` and SIGUSR1 handler inside the running GUI).
 
+#[cfg(feature = "gui")]
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "gui")]
 use gtk4 as gtk;
+#[cfg(feature = "gui")]
 use gtk::prelude::*;
 use ward_core::WardPaths;
 
+#[cfg(feature = "gui")]
 use crate::widgets;
 
 pub fn report_file(paths: &WardPaths) -> PathBuf {
@@ -16,6 +20,7 @@ pub fn report_file(paths: &WardPaths) -> PathBuf {
     paths.state_dir.join("ward-memory.txt")
 }
 
+#[cfg(feature = "gui")]
 fn parse_rollup(pid: &str) -> HashMap<String, u64> {
     let mut map = HashMap::new();
     let Ok(txt) = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) else {
@@ -32,6 +37,7 @@ fn parse_rollup(pid: &str) -> HashMap<String, u64> {
     map
 }
 
+#[cfg(feature = "gui")]
 fn top_mappings(pid: &str, top: usize) -> Vec<String> {
     let Ok(txt) = fs::read_to_string(format!("/proc/{pid}/smaps")) else {
         return Vec::new();
@@ -78,6 +84,7 @@ fn top_mappings(pid: &str, top: usize) -> Vec<String> {
         .collect()
 }
 
+#[cfg(feature = "gui")]
 pub fn build_report() -> String {
     let pid = std::process::id();
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
@@ -149,6 +156,7 @@ pub fn build_report() -> String {
     lines.join("\n") + "\n"
 }
 
+#[cfg(feature = "gui")]
 pub fn write_report(paths: &WardPaths) {
     let dest = report_file(paths);
     let tmp = dest.with_extension("txt.tmp");
